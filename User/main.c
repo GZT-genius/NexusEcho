@@ -1,69 +1,58 @@
 #include "stm32f10x.h"
-#include "bsp_beep.h"
+#include "bsp_led.h"
 
-/* ============================ SOS 求救信号 ============================
- * 摩尔斯码 ··· ——— ···  （S = 三个点，O = 三个划，再一个 S）
+/* ============================ 七色循环（彩虹灯） ============================
+ * 一颗 RGB 三色灯，通过三个通道的不同组合，依次点亮七种颜色：
+ *   红 -> 黄 -> 绿 -> 青 -> 蓝 -> 紫 -> 白 -> 循环
  *
- * 时间约定（沿用国际摩尔斯码的标准比例）：
- *   点(·)                    = 1 个 unit
- *   划(—)                    = 3 个 unit
- *   同一字母内两个符号的间隔  = 1 个 unit
- *   相邻两个字母之间的间隔    = 3 个 unit
- *   每一轮 SOS 之间的间隔     = 7 个 unit
+ * 组合关系（1 = 该通道亮，0 = 灭）：
+ *   红 (1,0,0)   黄 (1,1,0)   绿 (0,1,0)   青 (0,1,1)
+ *   蓝 (0,0,1)   紫 (1,0,1)   白 (1,1,1)
  *
- * unit 取 150ms，就是平时听到的"嘀嘀嘀 嗒嗒嗒 嘀嘀嘀"的节奏。
- * 想让它响得快一点就把 UNIT_MS 改小（比如 100），慢一点就改大（比如 200）。
- * ==================================================================== */
-#define UNIT_MS     150
-#define DOT_MS      (1 * UNIT_MS)       /* 点：150ms  */
-#define DASH_MS     (3 * UNIT_MS)       /* 划：450ms  */
-#define GAP_ELEM    (1 * UNIT_MS)       /* 字母内间隔 */
-#define GAP_LETTER  (3 * UNIT_MS)       /* 字母间间隔 */
-#define GAP_ROUND   (7 * UNIT_MS)       /* 轮次间间隔 */
+ * 每种颜色停留 COLOR_MS 毫秒，改这个数值就能调快慢。
+ * ======================================================================== */
+#define COLOR_MS    800
+
+typedef struct
+{
+    uint8_t r;
+    uint8_t g;
+    uint8_t b;
+} RGB_TypeDef;
+
+/* 七种颜色表，顺序即彩虹顺序 */
+static const RGB_TypeDef s_Rainbow[7] =
+{
+    {1, 0, 0},      /* 红 */
+    {1, 1, 0},      /* 黄 */
+    {0, 1, 0},      /* 绿 */
+    {0, 1, 1},      /* 青 */
+    {0, 0, 1},      /* 蓝 */
+    {1, 0, 1},      /* 紫 */
+    {1, 1, 1}       /* 白 */
+};
 
 static void Delay_ms(uint32_t ms);
-static void Beep_Once(uint16_t on_ms, uint16_t off_ms);
 
 /**
-  * @brief  主函数：蜂鸣器循环发出 SOS 求救信号
+  * @brief  主函数：RGB 灯七色循环显示
   * @param  无
   * @retval 无
   */
 int main(void)
 {
-    BEEP_Init();                        /* 初始化 PA8，上电不响 */
+    uint8_t i;
+
+    LED_Init();                         /* 初始化 PB5/PB0/PB1，上电全灭 */
 
     while (1)
     {
-        /* ---------- 第一个 S：三个点 · · · ---------- */
-        Beep_Once(DOT_MS,  GAP_ELEM);
-        Beep_Once(DOT_MS,  GAP_ELEM);
-        Beep_Once(DOT_MS,  GAP_LETTER);  /* 最后一个点后面接字母间隔 */
-
-        /* ---------- 中间的 O：三个划 — — — ---------- */
-        Beep_Once(DASH_MS, GAP_ELEM);
-        Beep_Once(DASH_MS, GAP_ELEM);
-        Beep_Once(DASH_MS, GAP_LETTER);
-
-        /* ---------- 第二个 S：三个点 · · · ---------- */
-        Beep_Once(DOT_MS,  GAP_ELEM);
-        Beep_Once(DOT_MS,  GAP_ELEM);
-        Beep_Once(DOT_MS,  GAP_ROUND);   /* 最后一个点后面接轮次间隔，然后重来 */
+        for (i = 0; i < 7; i++)
+        {
+            LED_SetColor(s_Rainbow[i].r, s_Rainbow[i].g, s_Rainbow[i].b);
+            Delay_ms(COLOR_MS);
+        }
     }
-}
-
-/**
-  * @brief  响一声：响 on_ms 毫秒，再静音 off_ms 毫秒
-  * @param  on_ms ：响的时长
-  * @param  off_ms：响完后的停顿时长
-  * @retval 无
-  */
-static void Beep_Once(uint16_t on_ms, uint16_t off_ms)
-{
-    BEEP_ON();
-    Delay_ms(on_ms);
-    BEEP_OFF();
-    Delay_ms(off_ms);
 }
 
 /**
