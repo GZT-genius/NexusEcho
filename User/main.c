@@ -3,75 +3,78 @@
 #include "bsp_led.h"
 
 /* ==========================================================================
- * 功能：
- *   K1 按一下 —— 蜂鸣器完整播一轮 SOS，播完立刻停（不需要再按一次）
- *   K2 按一下 —— 彩灯七色循环；再按一下 —— 全灭
+ * 按键改用【外部中断 EXTI】控制，不再在主循环里轮询
  *
- * 本版把“调用逻辑”和“SOS 代码”全部重写，思路换成最简单直接的方式：
- *   按键 -> 只置一个请求标志
- *   主循环 -> 看到标志就调用 SOS_PlayOnce() 阻塞播完一整轮
- *   Beep_Once() -> 每一次“响”结束都会先 BEEP_SET_OFF() 再去停，绝不残留
- *   整个函数返回前再无条件关一次
- *   => 蜂鸣器只有可能在 Beep_Once 的“响”期间是开着的，其余任何时刻都是关
+ *   K1 -> PA0  -> EXTI_Line0   -> EXTI0_IRQHandler      蜂鸣器：播一轮 SOS
+ *   K2 -> PC13 -> EXTI_Line13  -> EXTI15_10_IRQHandler  彩灯：开 / 关
  *
- * 如果烧进去发现“上电就一直响、按键反而让它停一下”，说明板上是三极管
- * 反相驱动，把下面 BEEP_ACTIVE_LOW 改成 0 即可（一处开关，全程序生效）。
+ * 中断里只做两件事：清中断标志、置一个“按键发生了”的标志位。
+ * 真正的动作放在主循环里执行，这样中断很短，不会卡住其它逻辑。
+ *
+ * 消抖方式：中断触发后置 lock，必须等按键松开（电平回低）才解锁，
+ *          所以在一次按下过程中抖动产生的多次中断都会被 lock 挡掉。
+ *
+ * SOS 仍是“按一次播一轮、播完自动停”，采用 10ms 节拍的状态机推进，
+ * 不阻塞主循环，因此播放期间按 K2 照样能开关彩灯。
+ *
+ * 硬件（依据野火指南者原理图 2020-05-06）：
+ *   蜂鸣器   PA8，Q4 为 NPN，PA8 高电平 -> 导通 -> 响
+ *   RGB 灯   红 PB5 / 绿 PB0 / 蓝 PB1，共阳极，低电平点亮
+ *   按键     KEY1 -> PA0（第23脚），KEY2 -> PC13，4.7K 下拉 + 按下接 3V3
+ *            => 空闲低电平，按下高电平，故 EXTI 用【上升沿】触发
  * ========================================================================== */
 
 /* ------------------------------ 开关与参数 ------------------------------ */
-#define BEEP_ACTIVE_LOW     0       /* 0 = 高电平响（本板 NPN 低边开关）；1 = 低电平响 */
-#define SWAP_KEYS           0       /* 1 = 交换两个按键的功能 */
+#define SELF_TEST       0       /* 1 = 上电先响 300ms，方便确认极性 */
+#define SWAP_KEYS       0       /* 1 = 交换两个按键的功能 */
 
-#define TICK_MS             10      /* 主循环节拍 ms */
-#define COLOR_MS            500     /* 彩灯每种颜色停留多久 */
+#define TICK_MS         10      /* 主循环节拍 ms */
+#define COLOR_MS        500     /* 彩灯每种颜色停留多久 */
+#define SELF_BEEP_MS    300     /* 自检时蜂鸣器响多久 */
+#define SOS_TIMEOUT_MS  8000    /* 看门狗：一轮 SOS 最多允许播多久 */
 
-#define DOT_MS              150     /* 短音 */
-#define DASH_MS             450     /* 长音 */
-#define GAP_ELEM_MS         150     /* 同一字母内符号之间 */
-#define GAP_LETTER_MS       450     /* 字母与字母之间 */
-#define GAP_ROUND_MS        1050    /* 一轮与下一轮之间 */
-
-#define COLOR_TICKS         (COLOR_MS / TICK_MS)
+#define COLOR_TICKS     (COLOR_MS / TICK_MS)
 
 /* ------------------------------ 按键引脚 ------------------------------ */
-#define KEY1_PORT           GPIOA
-#define KEY1_PIN            GPIO_Pin_0
-#define KEY2_PORT           GPIOC
-#define KEY2_PIN            GPIO_Pin_13
+#define KEY1_PORT       GPIOA
+#define KEY1_CLK        RCC_APB2Periph_GPIOA
+#define KEY1_PIN        GPIO_Pin_0
+#define KEY1_EXTI_LINE  EXTI_Line0
+#define KEY1_EXTI_PORT  GPIO_PortSourceGPIOA
+#define KEY1_EXTI_PIN   GPIO_PinSource0
+#define KEY1_IRQn       EXTI0_IRQn
 
-/* 统一的“响 / 停”出口，极性由 BEEP_ACTIVE_LOW 决定
- * 本板 Q4 为 NPN：PA8 -> R19 1K -> 基极，基极经 R12 10K 下拉到地，
- * 发射极接 GND，集电极接蜂鸣器（蜂鸣器另一端接 3V3）
- * => PA8 高电平 -> 基极有电流 -> 导通 -> 响
- * => PA8 低电平 -> 截止 -> 不响
- */
-#if BEEP_ACTIVE_LOW
-#define BEEP_SET_ON()       BEEP_ON()       /* 低电平 -> 响 */
-#define BEEP_SET_OFF()      BEEP_OFF()
-#else
-#define BEEP_SET_ON()       BEEP_OFF()      /* BEEP_OFF 宏是输出高电平 */
-#define BEEP_SET_OFF()      BEEP_ON()       /* BEEP_ON 宏是输出低电平 */
-#endif
+#define KEY2_PORT       GPIOC
+#define KEY2_CLK        RCC_APB2Periph_GPIOC
+#define KEY2_PIN        GPIO_Pin_13
+#define KEY2_EXTI_LINE  EXTI_Line13
+#define KEY2_EXTI_PORT  GPIO_PortSourceGPIOC
+#define KEY2_EXTI_PIN   GPIO_PinSource13
+#define KEY2_IRQn       EXTI15_10_IRQn
 
-typedef struct
+#define KEY1_DOWN()     (((KEY1_PORT->IDR) & KEY1_PIN) != 0)
+#define KEY2_DOWN()     (((KEY2_PORT->IDR) & KEY2_PIN) != 0)
+
+/* ============================ SOS 音序表 ============================
+ * 平铺写法，单位 ms：正数 = 响，负数 = 停，交替排列
+ *   短音 150，长音 450
+ *   同字母符号间隔 150，字母间隔 450，一轮结束 1050
+ *   S = . . .     O = - - -     S = . . .
+ * ================================================================== */
+static const int16_t s_SOS[] =
 {
-    GPIO_TypeDef *port;
-    uint16_t      pin;
-    uint8_t       idle;     /* 上电时学到的空闲电平 */
-    uint8_t       old;      /* 上一次的按下状态 */
-    uint8_t       stable;   /* 连续相同次数，用于消抖 */
-} Key_TypeDef;
+     150, -150,      /* S 第 1 个点 */
+     150, -150,      /* S 第 2 个点 */
+     150, -450,      /* S 第 3 个点 + 字母间隔 */
+     450, -150,      /* O 第 1 个长音 */
+     450, -150,      /* O 第 2 个长音 */
+     450, -450,      /* O 第 3 个长音 + 字母间隔 */
+     150, -150,      /* S 第 1 个点 */
+     150, -150,      /* S 第 2 个点 */
+     150, -1050      /* S 第 3 个点 + 一轮结束的长间隔 */
+};
 
-static Key_TypeDef s_Key1 = { KEY1_PORT, KEY1_PIN, 0, 0, 0 };
-static Key_TypeDef s_Key2 = { KEY2_PORT, KEY2_PIN, 0, 0, 0 };
-
-#if SWAP_KEYS
-#define KEY_BEEP            (&s_Key2)
-#define KEY_LED             (&s_Key1)
-#else
-#define KEY_BEEP            (&s_Key1)
-#define KEY_LED             (&s_Key2)
-#endif
+#define SOS_ITEMS   ((uint8_t)(sizeof(s_SOS) / sizeof(s_SOS[0])))
 
 /* 七种颜色：红 黄 绿 青 蓝 紫 白 */
 typedef struct
@@ -92,137 +95,291 @@ static const RGB_TypeDef s_Rainbow[7] =
     {1, 1, 1}   /* 白 */
 };
 
-/* ------------------------------ 运行状态 ------------------------------ */
-static uint8_t  g_sos_req   = 0;    /* 有 1 表示“请求播一轮” */
-static uint8_t  g_led_on    = 0;
+/* ------------------------------ 全局状态 ------------------------------ */
+/* 中断与主循环共享，必须加 volatile，否则编译器可能把读操作优化掉 */
+static volatile uint8_t g_key1_edge = 0;   /* 中断里置 1 */
+static volatile uint8_t g_key2_edge = 0;
+
+static uint8_t  g_k1_lock = 0;     /* 按下期间锁定，防止抖动重复触发 */
+static uint8_t  g_k2_lock = 0;
+
+static uint8_t  g_sos_on   = 0;    /* 1 = 正在播 SOS */
+static uint8_t  g_sos_idx  = 0;
+static uint16_t g_sos_cnt  = 0;
+static uint16_t g_sos_run  = 0;
+
+static uint8_t  g_led_on     = 0;
 static uint16_t g_color_tick = 0;
 static uint8_t  g_color_idx  = 0;
 
 /* ------------------------------ 函数声明 ------------------------------ */
 static void    Delay_ms(uint32_t ms);
-static void    Service_Delay(uint16_t ms);
-static void    Beep_Once(uint16_t on_ms, uint16_t off_ms);
-static void    SOS_PlayOnce(void);
-static void    KEY_Init(void);
-static uint8_t KEY_Scan(Key_TypeDef *key);
-static void    LED_Toggle(void);
+static void    KEY_EXTI_Init(void);
+static void    SOS_Start(void);
+static void    SOS_Stop(void);
+static void    SOS_Task(void);
 static void    LED_Task(void);
+static void    KEY_Process(void);
 
 /**
   * @brief  主函数
   */
 int main(void)
 {
-    BEEP_Init();                /* PA8 推挽输出 */
-    BEEP_SET_OFF();             /* 立刻明确置为“不响” */
-    LED_Init();                 /* PB5/PB0/PB1，上电全灭 */
-    KEY_Init();                 /* PA0 / PC13 输入 + 学习空闲电平 */
+    BEEP_Init();                /* PA8 推挽输出，BEEP_OFF() -> 低电平 -> 不响 */
+    LED_Init();                 /* PB5/PB0/PB1 推挽输出，上电全灭 */
+    KEY_EXTI_Init();            /* PA0 / PC13 配置为 EXTI 上升沿中断 */
+
+#if SELF_TEST
+    BEEP_ON();
+    Delay_ms(SELF_BEEP_MS);
+    BEEP_OFF();
+#endif
 
     while (1)
     {
-        /* ---- 1. 按键只负责“提要求”，不直接操作硬件 ---- */
-        if (KEY_Scan(KEY_BEEP) != 0)
+        KEY_Process();          /* 处理中断置起来的标志 */
+        SOS_Task();             /* 蜂鸣器任务：播 SOS */
+
+        if (g_sos_on == 0)
         {
-            g_sos_req = 1;
+            BEEP_OFF();         /* 没在播就每拍强制关一次，绝不残留 */
         }
 
-        if (KEY_Scan(KEY_LED) != 0)
-        {
-            LED_Toggle();
-        }
+        LED_Task();             /* 彩灯任务 */
+        Delay_ms(TICK_MS);      /* 走一个节拍 */
+    }
+}
 
-        /* ---- 2. 有请求就完整播一轮，函数返回时一定是关的 ---- */
-        if (g_sos_req != 0)
-        {
-            g_sos_req = 0;
-            SOS_PlayOnce();
-        }
+/* ============================ 按键处理 ============================ */
 
-        /* ---- 3. 彩灯刷新 + 走一拍 ---- */
-        LED_Task();
-        Delay_ms(TICK_MS);
+/**
+  * @brief  按键中断的后续处理（在主循环里执行，不在中断里做耗时操作）
+  */
+static void KEY_Process(void)
+{
+    /* ---- K1：蜂鸣器 ---- */
+    if (g_key1_edge != 0)
+    {
+        g_key1_edge = 0;                    /* 先清标志 */
+
+        if (g_k1_lock == 0)                 /* 抖动期间的重复中断会被锁挡掉 */
+        {
+            g_k1_lock = 1;
+
+            if (g_sos_on == 0)
+            {
+                SOS_Start();                /* 没在播 -> 播一轮 */
+            }
+            else
+            {
+                SOS_Stop();                 /* 正在播 -> 立刻中止 */
+            }
+        }
+    }
+
+    if (KEY1_DOWN() == 0)                   /* 松开后解锁，允许下一次触发 */
+    {
+        g_k1_lock = 0;
+    }
+
+    /* ---- K2：彩灯 ---- */
+    if (g_key2_edge != 0)
+    {
+        g_key2_edge = 0;
+
+        if (g_k2_lock == 0)
+        {
+            g_k2_lock = 1;
+
+            g_led_on     = (uint8_t)(g_led_on ? 0 : 1);
+            g_color_tick = 0;
+
+            if (g_led_on == 0)
+            {
+                LED_Off();
+                g_color_idx = 0;
+            }
+        }
+    }
+
+    if (KEY2_DOWN() == 0)
+    {
+        g_k2_lock = 0;
+    }
+}
+
+/**
+  * @brief  按键 + EXTI + NVIC 初始化
+  * @note   PA0/PC13：下拉输入；EXTI 上升沿触发（按下才产生中断）
+  */
+static void KEY_EXTI_Init(void)
+{
+    GPIO_InitTypeDef  GPIO_InitStructure;
+    EXTI_InitTypeDef  EXTI_InitStructure;
+    NVIC_InitTypeDef  NVIC_InitStructure;
+
+    /* 1. 打开 GPIO 与 AFIO 时钟（EXTI 的引脚选择寄存器在 AFIO 里） */
+    RCC_APB2PeriphClockCmd(KEY1_CLK | KEY2_CLK | RCC_APB2Periph_AFIO, ENABLE);
+
+    /* 2. 两个按键都配成下拉输入 */
+    GPIO_InitStructure.GPIO_Mode  = GPIO_Mode_IPD;
+    GPIO_InitStructure.GPIO_Speed = GPIO_Speed_50MHz;
+
+    GPIO_InitStructure.GPIO_Pin = KEY1_PIN;
+    GPIO_Init(KEY1_PORT, &GPIO_InitStructure);
+
+    GPIO_InitStructure.GPIO_Pin = KEY2_PIN;
+    GPIO_Init(KEY2_PORT, &GPIO_InitStructure);
+
+    /* 3. 把 EXTI 线接到对应端口：PA0 -> Line0，PC13 -> Line13 */
+    GPIO_EXTILineConfig(KEY1_EXTI_PORT, KEY1_EXTI_PIN);
+    GPIO_EXTILineConfig(KEY2_EXTI_PORT, KEY2_EXTI_PIN);
+
+    /* 4. EXTI 配置：中断模式 + 上升沿 + 使能 */
+    EXTI_InitStructure.EXTI_Mode    = EXTI_Mode_Interrupt;
+    EXTI_InitStructure.EXTI_Trigger = EXTI_Trigger_Rising;
+    EXTI_InitStructure.EXTI_LineCmd = ENABLE;
+
+    EXTI_InitStructure.EXTI_Line = KEY1_EXTI_LINE;
+    EXTI_Init(&EXTI_InitStructure);
+
+    EXTI_InitStructure.EXTI_Line = KEY2_EXTI_LINE;
+    EXTI_Init(&EXTI_InitStructure);
+
+    /* 5. NVIC：使能两条中断，优先级给到较高（抢占 1，子优先级 1） */
+    NVIC_InitStructure.NVIC_IRQChannel                   = KEY1_IRQn;
+    NVIC_InitStructure.NVIC_IRQChannelPreemptionPriority = 1;
+    NVIC_InitStructure.NVIC_IRQChannelSubPriority        = 1;
+    NVIC_InitStructure.NVIC_IRQChannelCmd                = ENABLE;
+    NVIC_Init(&NVIC_InitStructure);
+
+    NVIC_InitStructure.NVIC_IRQChannel                   = KEY2_IRQn;
+    NVIC_Init(&NVIC_InitStructure);
+
+    /* 6. 清掉可能残留的挂起标志，避免上电误触发 */
+    EXTI_ClearITPendingBit(KEY1_EXTI_LINE);
+    EXTI_ClearITPendingBit(KEY2_EXTI_LINE);
+}
+
+/**
+  * @brief  EXTI0 中断服务函数：K1（PA0）
+  * @note   只清标志 + 置标志，几微秒内返回
+  */
+void EXTI0_IRQHandler(void)
+{
+    if (EXTI_GetITStatus(KEY1_EXTI_LINE) != RESET)
+    {
+        EXTI_ClearITPendingBit(KEY1_EXTI_LINE);
+
+        if (KEY1_DOWN())            /* 真是按下（高电平）才上报，滤掉毛刺 */
+        {
+            g_key1_edge = 1;
+        }
+    }
+}
+
+/**
+  * @brief  EXTI15_10 中断服务函数：K2（PC13）
+  */
+void EXTI15_10_IRQHandler(void)
+{
+    if (EXTI_GetITStatus(KEY2_EXTI_LINE) != RESET)
+    {
+        EXTI_ClearITPendingBit(KEY2_EXTI_LINE);
+
+        if (KEY2_DOWN())
+        {
+            g_key2_edge = 1;
+        }
     }
 }
 
 /* ============================ SOS 播放 ============================ */
 
 /**
-  * @brief  响 on_ms，然后停 off_ms
-  * @note   关键点：响的这段时间一结束，先把引脚置为“停”，再去等 off_ms。
-  *         所以任何一次调用返回时，蜂鸣器都是关着的。
+  * @brief  开始播放一轮 SOS
   */
-static void Beep_Once(uint16_t on_ms, uint16_t off_ms)
+static void SOS_Start(void)
 {
-    BEEP_SET_ON();              /* 开始响 */
-    Service_Delay(on_ms);       /* 响 on_ms（期间彩灯照常刷新） */
-    BEEP_SET_OFF();             /* 先关，绝不等下一句 */
-    Service_Delay(off_ms);      /* 再停 off_ms */
+    g_sos_on  = 1;
+    g_sos_idx = 0;
+    g_sos_run = 0;
+    g_sos_cnt = (uint16_t)(s_SOS[0] / TICK_MS);    /* 第 0 项一定是“响” */
+    BEEP_ON();
 }
 
 /**
-  * @brief  完整播放一轮 SOS：S(...) O(---) S(...)
-  * @note   最后再无条件关一次，作为兜底
+  * @brief  停止播放，并确保引脚回到“不响”
   */
-static void SOS_PlayOnce(void)
+static void SOS_Stop(void)
 {
-    /* ---------------- S : 三个短音 ---------------- */
-    Beep_Once(DOT_MS, GAP_ELEM_MS);
-    Beep_Once(DOT_MS, GAP_ELEM_MS);
-    Beep_Once(DOT_MS, GAP_LETTER_MS);
-
-    /* ---------------- O : 三个长音 ---------------- */
-    Beep_Once(DASH_MS, GAP_ELEM_MS);
-    Beep_Once(DASH_MS, GAP_ELEM_MS);
-    Beep_Once(DASH_MS, GAP_LETTER_MS);
-
-    /* ---------------- S : 三个短音 ---------------- */
-    Beep_Once(DOT_MS, GAP_ELEM_MS);
-    Beep_Once(DOT_MS, GAP_ELEM_MS);
-    Beep_Once(DOT_MS, GAP_ROUND_MS);
-
-    BEEP_SET_OFF();             /* 兜底：函数返回前引脚一定是“停” */
+    g_sos_on  = 0;
+    g_sos_idx = 0;
+    g_sos_cnt = 0;
+    g_sos_run = 0;
+    BEEP_OFF();
 }
 
 /**
-  * @brief  带“服务”的延时：按 10ms 切片，切片之间刷新彩灯、响应 K2
-  * @param  ms：要延时的毫秒数
-  * @note   这样蜂鸣器在播 SOS 的 5 秒里，彩灯照样在走色、K2 照样能开关灯
+  * @brief  SOS 播放任务：每 TICK_MS 调一次，走到表尾自动结束
   */
-static void Service_Delay(uint16_t ms)
+static void SOS_Task(void)
 {
-    uint16_t i;
+    int16_t  item;
+    uint16_t ms;
 
-    for (i = 0; i < ms; i = (uint16_t)(i + TICK_MS))
+    if (g_sos_on == 0)
     {
-        if (KEY_Scan(KEY_LED) != 0)     /* 播放期间也能切彩灯 */
-        {
-            LED_Toggle();
-        }
-
-        LED_Task();
-        Delay_ms(TICK_MS);
+        return;
     }
+
+    /* 看门狗：万一计数异常，8 秒也强制关断 */
+    g_sos_run++;
+    if (g_sos_run > (SOS_TIMEOUT_MS / TICK_MS))
+    {
+        SOS_Stop();
+        return;
+    }
+
+    if (g_sos_cnt > 0)
+    {
+        g_sos_cnt--;
+    }
+
+    if (g_sos_cnt > 0)              /* 当前项还没走完 */
+    {
+        return;
+    }
+
+    g_sos_idx++;                    /* 切到下一项 */
+
+    if (g_sos_idx >= SOS_ITEMS)     /* 整轮结束 */
+    {
+        SOS_Stop();
+        return;
+    }
+
+    item = s_SOS[g_sos_idx];
+
+    if (item > 0)
+    {
+        BEEP_ON();
+        ms = (uint16_t)item;
+    }
+    else
+    {
+        BEEP_OFF();
+        ms = (uint16_t)(-item);
+    }
+
+    g_sos_cnt = ms / TICK_MS;
 }
 
 /* ============================ 彩灯 ============================ */
 
 /**
-  * @brief  彩灯开关翻转
-  */
-static void LED_Toggle(void)
-{
-    g_led_on     = (uint8_t)(g_led_on ? 0 : 1);
-    g_color_tick = 0;
-
-    if (g_led_on == 0)
-    {
-        LED_Off();
-        g_color_idx = 0;
-    }
-}
-
-/**
-  * @brief  彩灯任务：每 COLOR_MS 换一种颜色
+  * @brief  彩灯任务：开启后每 COLOR_MS 换一种颜色
   */
 static void LED_Task(void)
 {
@@ -231,7 +388,7 @@ static void LED_Task(void)
         return;
     }
 
-    if (g_color_tick == 0)              /* 到点换色 */
+    if (g_color_tick == 0)
     {
         LED_SetColor(s_Rainbow[g_color_idx].r,
                      s_Rainbow[g_color_idx].g,
@@ -244,65 +401,6 @@ static void LED_Task(void)
     {
         g_color_tick = 0;
     }
-}
-
-/* ============================ 按键 ============================ */
-
-/**
-  * @brief  按键初始化：配置输入 + 学习空闲电平
-  */
-static void KEY_Init(void)
-{
-    GPIO_InitTypeDef GPIO_InitStructure;
-
-    RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOA | RCC_APB2Periph_GPIOC, ENABLE);
-
-    GPIO_InitStructure.GPIO_Mode  = GPIO_Mode_IPD;      /* 下拉输入 */
-    GPIO_InitStructure.GPIO_Speed = GPIO_Speed_50MHz;
-
-    GPIO_InitStructure.GPIO_Pin = KEY1_PIN;
-    GPIO_Init(KEY1_PORT, &GPIO_InitStructure);
-
-    GPIO_InitStructure.GPIO_Pin = KEY2_PIN;
-    GPIO_Init(KEY2_PORT, &GPIO_InitStructure);
-
-    Delay_ms(30);
-    s_Key1.idle = GPIO_ReadInputDataBit(KEY1_PORT, KEY1_PIN) ? 1 : 0;
-    s_Key2.idle = GPIO_ReadInputDataBit(KEY2_PORT, KEY2_PIN) ? 1 : 0;
-
-    s_Key1.old    = 0;
-    s_Key2.old    = 0;
-    s_Key1.stable = 0;
-    s_Key2.stable = 0;
-}
-
-/**
-  * @brief  按键扫描：与空闲电平不同且稳定 20ms 才算按下，只在“刚按下”返回 1
-  */
-static uint8_t KEY_Scan(Key_TypeDef *key)
-{
-    uint8_t level   = GPIO_ReadInputDataBit(key->port, key->pin) ? 1 : 0;
-    uint8_t pressed = (level != key->idle) ? 1 : 0;
-
-    if (pressed != key->old)
-    {
-        key->stable++;
-        if (key->stable >= 2)
-        {
-            key->old    = pressed;
-            key->stable = 0;
-            if (pressed != 0)
-            {
-                return 1;
-            }
-        }
-    }
-    else
-    {
-        key->stable = 0;
-    }
-
-    return 0;
 }
 
 /* ============================ 延时 ============================ */
