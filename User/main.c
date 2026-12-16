@@ -1,6 +1,7 @@
 #include "stm32f10x.h"
 #include "bsp_beep.h"
 #include "bsp_led.h"
+#include "bsp_dht11.h"
 
 /* ==========================================================================
  * STM32F103ZE（野火指南者）SysTick 精准 500ms 时基 + USART1 上位机指令控制
@@ -70,6 +71,7 @@ static uint32_t s_last_tick10 = 0;              /* 主循环已处理到的 10ms 节拍 */
 static uint8_t  s_led_run     = 0;              /* 1 = 七色灯循环中 */
 static uint8_t  s_color_idx   = 0;              /* 当前颜色序号 */
 static uint8_t  s_beep_on     = 0;              /* 1 = 蜂鸣器响应已开启 */
+static uint8_t  s_dht_div     = 0;              /* DHT11 分频计数：2 x 500ms = 1s */              /* 1 = 蜂鸣器响应已开启 */
 
 /* SOS 状态机变量（沿用原命名） */
 static uint8_t  g_sos_on   = 0;    /* 1 = 正在播 SOS */
@@ -124,6 +126,8 @@ static void    UART_SendString(const char *str);
 static uint8_t UART_ReadChar(char *ch);
 static void    Handle_Command(char ch);
 static void    Period_Task(void);
+static void    UART_SendUInt(uint8_t val);
+static void    DHT11_Report(void);
 static void    LED_Show(uint8_t idx);
 static void    SOS_Start(void);
 static void    SOS_Stop(void);
@@ -138,6 +142,7 @@ int main(void)
 
     BEEP_Init();            /* PA8 推挽输出，默认低电平，蜂鸣器不响 */
     LED_Init();             /* PB5/PB0/PB1 推挽输出，七色全灭 */
+    DHT11_Init();           /* PE6 单总线，打开 DWT 微秒计时 */
     UART1_Init();           /* USART1 115200，开 RXNE 中断 */
     SysTick_1ms_Init();     /* SysTick 1ms 中断，累加出精准的 500ms */
 
@@ -301,6 +306,14 @@ static void Period_Task(void)
         }
 
         LED_Show(s_color_idx);
+    }
+
+    /* 每 2 个 500ms 周期读一次：DHT11 采样率不能高于 1Hz */
+    s_dht_div++;
+    if (s_dht_div >= 2U)
+    {
+        s_dht_div = 0;
+        DHT11_Report();
     }
 }
 
@@ -520,6 +533,72 @@ static void UART_SendString(const char *str)
         UART_SendChar(*str);
         str++;
     }
+}
+
+/**
+  * @brief  串口输出一个 0~255 的无符号整数，避免引入 printf 增加体积
+  * @param  val: 待输出的数值
+  * @retval 无
+  */
+static void UART_SendUInt(uint8_t val)
+{
+    char    buf[3];
+    uint8_t n = 0;
+    uint8_t i;
+
+    if (val >= 100U)
+    {
+        buf[n++] = (char)('0' + (val / 100U));
+        buf[n++] = (char)('0' + ((val / 10U) % 10U));
+        buf[n++] = (char)('0' + (val % 10U));
+    }
+    else if (val >= 10U)
+    {
+        buf[n++] = (char)('0' + (val / 10U));
+        buf[n++] = (char)('0' + (val % 10U));
+    }
+    else
+    {
+        buf[n++] = (char)('0' + val);
+    }
+
+    i = 0;
+    while (i < n)                   /* 正向发：buf[0] 是最高位 */
+    {
+        UART_SendChar(buf[i]);
+        i++;
+    }
+}
+
+/**
+  * @brief  读一次 DHT11 并把结果打到串口，失败时打印原因
+  * @param  无
+  * @retval 无
+  */
+static void DHT11_Report(void)
+{
+    DHT11_Data_t data;
+    uint8_t      status;
+
+    status = DHT11_Read(&data);
+
+    if (status != DHT11_OK)
+    {
+        UART_SendString("\r\n[DHT11] read fail: ");
+        UART_SendString(DHT11_ErrString(status));
+        UART_SendString("\r\n");
+        return;
+    }
+
+    UART_SendString("\r\n[DHT11] Temp=");
+    UART_SendUInt(data.temp_int);
+    UART_SendString(".");
+    UART_SendUInt(data.temp_dec);
+    UART_SendString(" C   Humi=");
+    UART_SendUInt(data.humi_int);
+    UART_SendString(".");
+    UART_SendUInt(data.humi_dec);
+    UART_SendString(" %RH\r\n");
 }
 
 /*********************************************END OF FILE**********************/
