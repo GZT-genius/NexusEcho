@@ -22,6 +22,11 @@ typedef struct
     volatile uint8_t last_cmd;   /* 最近一次串口指令字符 */
     volatile uint8_t key_last;   /* 最近一次按键：1=KEY1短按，2=KEY2，3=KEY1长按切屏 */
     volatile uint8_t screen_on;  /* 1=屏幕背光亮，0=背光灭（KEY1 长按切换） */
+    volatile uint8_t  mpu_ok;    /* 1=MPU6050 通信正常，0=未接/离线 */
+    volatile uint8_t  activity;  /* 0=静止 1=步行 2=跑步 */
+    volatile uint16_t cadence;   /* 当前步频（步/分钟） */
+    volatile uint16_t accel_mg;  /* 当前合加速度（mg） */
+    volatile uint32_t steps;     /* 累计步数 */
 } UI_State_t;
 
 /* 在 main.c 中定义 */

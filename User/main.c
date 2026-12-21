@@ -6,6 +6,7 @@
 #include "bsp_beep.h"
 #include "bsp_led.h"
 #include "bsp_dht11.h"
+#include "bsp_mpu6050.h"
 #include "app_ui.h"
 
 /* ==========================================================================
@@ -28,9 +29,11 @@
  *                   （红→黄→绿→青→蓝→紫→白），关灯时阻塞不占 CPU
  *   4. BEEP_Task   （优先级 3）蜂鸣器响应：播放一轮 SOS 状态机，
  *                   每 10ms 推进一拍，播完自动停，也可随时中止
- *   5. DHT11_Task  （优先级 1）温湿度：每 1000ms 读一次 DHT11 并从串口打印
- *   6. GUI_Task    （优先级 1）emWin 界面：ILI9341 + STemWin 仪表盘，每 150ms 刷新
- *                  显示温湿度、七色灯颜色、SOS 状态、最近指令与按键
+ *   5. DHT11_Task  （优先级 1）温湿度：每 1000ms 读一次 DHT11，并从串口输出温湿度+步数
+ *   6. GUI_Task    （优先级 1）ILI9341 直接写屏界面：科技首页/时间环境/系统状态/操作指南/计步器
+ *                  触摸屏 XPT2046 或电容按键 TPAD1 翻页
+ *   7. MPU6050_Task（优先级 2）计步器：MPU6050 INT 数据就绪中断唤醒（50Hz），
+ *                  低通提取重力基线 + 动态峰值滞回检测步态
  *
  * 任务间通信：
  *   xLedQueue  （队列） 按键任务/串口任务 -> LED 任务，命令 '1' '2' 'T'
@@ -44,6 +47,8 @@
  *   按键   KEY1=PA0，KEY2=PC13，4.7K 下拉，按下接 3V3，上升沿触发
  *   串口   USART1 PA9(TX)/PA10(RX)，115200 8-N-1，板载 CH340
  *   DHT11  PE6 单总线
+ *   MPU6050 软件 I2C：SCL=PB8，SDA=PB9，INT=PB6（EXTI6；VCC=3V3，GND=GND，AD0=GND）
+ *   注：PB0 是绿灯且与 KEY1(PA0) 共用 EXTI0，INT 不能接 PB0
  *
  * 中断优先级：NVIC 分组 4（4 位抢占）。
  *   SysTick/PendSV = 15（FreeRTOS 内核用最低优先级）
@@ -57,12 +62,18 @@
 #define COLOR_NUM           7
 #define SOS_TIMEOUT_MS      8000        /* 看门狗：一轮 SOS 最多允许播多久 */
 #define DHT11_PERIOD_MS     1000        /* DHT11 采样周期 */
+#define MPU_INT_TIMEOUT_MS  50          /* 等待 MPU6050 INT 超时（正常 20ms 一次，超时兜底） */
+#define PED_STEP_HIGH_MG    140         /* 步态动态加速度触发门限（mg） */
+#define PED_STEP_LOW_MG     55          /* 步态脉冲回落门限（mg） */
+#define PED_MIN_STEP_MS     260U        /* 两步最短间隔（ms） */
+#define PED_IDLE_MS         2000U       /* 超过 2s 无新步判为静止 */
 #define SHOW_BANNER         1
 #define UART_RX_QUEUE_LEN   16
 #define KEY1_LONG_TICKS     100         /* KEY1 长按判定：100 × 10ms = 1s */
 
 /* 任务优先级（0 最低，configMAX_PRIORITIES-1 = 4 最高） */
 #define PRIO_DHT11          1
+#define PRIO_MPU            2
 #define PRIO_GUI            1
 #define PRIO_KEY            2
 #define PRIO_LED            2
@@ -75,6 +86,7 @@
 #define STACK_LED           160
 #define STACK_BEEP          160
 #define STACK_DHT11         320
+#define STACK_MPU           256
 #define STACK_GUI           1024        /* emWin 调用层次较深，栈给 4KB */
 
 /* ------------------------------ 按键引脚 ------------------------------ */
@@ -102,6 +114,7 @@ static QueueHandle_t     xLedQueue     = NULL;  /* 发给 LED 任务：'1' '2' 'T' */
 static QueueHandle_t     xBeepQueue    = NULL;  /* 发给蜂鸣器任务：'3' '4' 'T' '0' */
 static QueueHandle_t     xUartRxQueue  = NULL;  /* 串口中断发来的单字节 */
 static SemaphoreHandle_t xUartTxMutex  = NULL;  /* 串口发送互斥量 */
+static TaskHandle_t      g_mpu_task    = NULL;  /* 计步任务句柄，INT 中断用它发通知 */
 
 /* --------------------- 屏幕界面共享状态（各任务写，GUI 任务读） ----------------- */
 volatile UI_State_t g_ui;
@@ -160,6 +173,7 @@ static void UART_Task(void *pvParameters);
 static void LED_Task(void *pvParameters);
 static void BEEP_Task(void *pvParameters);
 static void DHT11_Task(void *pvParameters);
+static void MPU6050_Task(void *pvParameters);
 
 static void Send_LedCmd(char cmd);
 static void Send_BeepCmd(char cmd);
@@ -168,6 +182,8 @@ static void LED_Show(uint8_t idx);
 static void SOS_Step(uint8_t *idx, uint16_t *cnt, uint16_t *run, uint8_t *playing);
 static char *Append_Str(char *p, const char *s);
 static char *Append_UInt(char *p, uint8_t val);
+static char *Append_Steps(char *p, uint32_t val);
+static void UART_ReportData(void);
 
 /* ================================ main ================================ */
 int main(void)
@@ -197,11 +213,12 @@ int main(void)
 
     UART1_Init();           /* USART1 115200，开 RXNE 中断 */
     KEY_EXTI_Init();        /* PA0 / PC13 配置为 EXTI 上升沿中断 */
+    MPU6050_INT_Init();     /* PB6 配置为 EXTI6 上升沿中断（MPU6050 INT） */
 
 #if SHOW_BANNER
-    UART_SendString("\r\n=== STM32F103 | FreeRTOS 5 tasks | USART1 115200 ===\r\n");
+    UART_SendString("\r\n=== STM32F103 | FreeRTOS 7 tasks | USART1 115200 ===\r\n");
     UART_SendString("1:LED ON(7 colors / 500ms)  2:LED OFF  3:SOS  4:BEEP OFF  0:ALL OFF\r\n");
-    UART_SendString("KEY1: short=SOS, hold=LCD   KEY2: LED on/off\r\n");
+    UART_SendString("5:DATA (Temp/Humi/Steps)   KEY1: short=SOS, hold=LCD   KEY2: LED on/off\r\n");
 #endif
 
     /* 创建五个功能任务 */
@@ -210,6 +227,7 @@ int main(void)
     if (xTaskCreate(LED_Task,   "LED",   STACK_LED,   NULL, PRIO_LED,   NULL) != pdPASS) while (1);
     if (xTaskCreate(BEEP_Task,  "BEEP",  STACK_BEEP,  NULL, PRIO_BEEP,  NULL) != pdPASS) while (1);
     if (xTaskCreate(DHT11_Task, "DHT11", STACK_DHT11, NULL, PRIO_DHT11, NULL) != pdPASS) while (1);
+    if (xTaskCreate(MPU6050_Task,"MPU",  STACK_MPU,   NULL, PRIO_MPU,   NULL) != pdPASS) while (1);
     if (xTaskCreate(GUI_Task,   "GUI",   STACK_GUI,   NULL, PRIO_GUI,   NULL) != pdPASS) while (1);
 
     /* 启动调度器，之后永远不会返回 */
@@ -385,6 +403,12 @@ static void Handle_Command(char ch)
             UART_Print("\r\n[OK] 0 ALL OFF : led + beep released\r\n");
             break;
 
+        case '5':                       /* 查询当前温湿度与步数 */
+        case 's':
+        case 'S':
+            UART_ReportData();
+            break;
+
         case '\r':                      /* 回车换行/空格 只是结束符，忽略 */
         case '\n':
         case ' ':
@@ -392,7 +416,7 @@ static void Handle_Command(char ch)
             break;
 
         default:
-            UART_Print("\r\n[??] unknown cmd, use 0 / 1 / 2 / 3 / 4\r\n");
+            UART_Print("\r\n[??] unknown cmd, use 0 / 1 / 2 / 3 / 4 / 5\r\n");
             break;
     }
 }
@@ -678,14 +702,119 @@ static char *Append_UInt(char *p, uint8_t val)
 }
 
 /**
-  * @brief  DHT11 任务：每 1000ms 读一次温湿度并从串口打印
+  * @brief  往字符缓冲区追加 6 位补零步数（上限 999999），返回新的写入位置
+  */
+static char *Append_Steps(char *p, uint32_t val)
+{
+    static const uint32_t pow10[6] = {100000UL, 10000UL, 1000UL, 100UL, 10UL, 1UL};
+    uint8_t i;
+    uint8_t digit;
+
+    if (val > 999999UL)
+    {
+        val = 999999UL;
+    }
+    for (i = 0U; i < 6U; i++)
+    {
+        digit = (uint8_t)((val / pow10[i]) % 10UL);
+        *p++ = (char)('0' + digit);
+    }
+    return p;
+}
+
+/**
+  * @brief  从串口输出一行统一的遥测数据：温湿度 + 步数 + 步频 + 运动状态
+  */
+static void UART_ReportData(void)
+{
+    char     line[160];
+    char    *p;
+    uint8_t  dht_has;
+    uint8_t  dht_ok;
+    uint8_t  mpu_ok;
+    uint8_t  activity;
+    uint8_t  temp_int;
+    uint8_t  temp_dec;
+    uint8_t  humi_int;
+    uint8_t  humi_dec;
+    uint16_t cadence;
+    uint16_t accel_mg;
+    uint32_t steps;
+
+    /* 快照，避免拼字符串时被其它任务改到一半 */
+    taskENTER_CRITICAL();
+    dht_has  = g_ui.dht_has;
+    dht_ok   = g_ui.dht_ok;
+    mpu_ok   = g_ui.mpu_ok;
+    activity = g_ui.activity;
+    temp_int = g_ui.temp_int;
+    temp_dec = g_ui.temp_dec;
+    humi_int = g_ui.humi_int;
+    humi_dec = g_ui.humi_dec;
+    cadence  = g_ui.cadence;
+    accel_mg = g_ui.accel_mg;
+    steps    = g_ui.steps;
+    taskEXIT_CRITICAL();
+
+    p = line;
+    p = Append_Str(p, "\r\n[DATA] Temp=");
+    if ((dht_has != 0U) && (dht_ok != 0U))
+    {
+        p = Append_UInt(p, temp_int);
+        p = Append_Str(p, ".");
+        p = Append_UInt(p, temp_dec);
+        p = Append_Str(p, " C  Humi=");
+        p = Append_UInt(p, humi_int);
+        p = Append_Str(p, ".");
+        p = Append_UInt(p, humi_dec);
+        p = Append_Str(p, " %RH");
+    }
+    else
+    {
+        p = Append_Str(p, "--.- C  Humi=--.- %RH");
+    }
+
+    p = Append_Str(p, "  Steps=");
+    if (mpu_ok != 0U)
+    {
+        p = Append_Steps(p, steps);
+        p = Append_Str(p, "  Cadence=");
+        p = Append_UInt(p, (uint8_t)((cadence > 255U) ? 255U : cadence));
+        p = Append_Str(p, "SPM  Activity=");
+        if (activity == 2U)
+        {
+            p = Append_Str(p, "RUNNING");
+        }
+        else if (activity == 1U)
+        {
+            p = Append_Str(p, "WALKING");
+        }
+        else
+        {
+            p = Append_Str(p, "IDLE");
+        }
+        p = Append_Str(p, "  Accel=");
+        p = Append_UInt(p, (uint8_t)(accel_mg / 1000U));
+        p = Append_Str(p, ".");
+        *p++ = (char)('0' + (uint8_t)(((accel_mg % 1000U) / 10U) / 10U));
+        *p++ = (char)('0' + (uint8_t)(((accel_mg % 1000U) / 10U) % 10U));
+        p = Append_Str(p, "g  MPU=ONLINE\r\n");
+    }
+    else
+    {
+        p = Append_Str(p, "------  Cadence=---SPM  Activity=--  Accel=--.--g  MPU=OFFLINE\r\n");
+    }
+    *p = '\0';
+    UART_Print(line);
+}
+
+/**
+  * @brief  DHT11 任务：每 1000ms 读一次温湿度，并统一输出温湿度与步数
   */
 static void DHT11_Task(void *pvParameters)
 {
     DHT11_Data_t data;
     uint8_t      status;
-    char         line[80];
-    char        *p;
     TickType_t   last_wake;
 
     (void)pvParameters;
@@ -712,32 +841,157 @@ static void DHT11_Task(void *pvParameters)
             g_ui.dht_ok = 0;
         }
 
-        if (status != DHT11_OK)
+        /* 每 1s 统一输出一行：温湿度 + 步数 + 步频 + 运动状态 */
+        UART_ReportData();
+
+        vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(DHT11_PERIOD_MS));
+    }
+}
+
+/* ============================ 任务 7：MPU6050 计步 ============================ */
+
+/**
+  * @brief  MPU6050 计步任务：INT 数据就绪中断唤醒（50Hz），读合加速度做步态检测
+  * @note   INT 每 20ms 触发一次，任务阻塞等通知，不再固定延时轮询；
+  *         若 50ms 内没等到 INT（未接 INT 或模块异常）则兜底读一次；
+  *         传感器未接/掉线时每 1s 重试，不影响其它任务。
+  */
+static void MPU6050_Task(void *pvParameters)
+{
+    int32_t  grav_mg = 1000;
+    int32_t  dyn_f = 0;
+    int32_t  dyn_mg;
+    uint16_t mag_mg = 1000U;
+    uint32_t now_ms;
+    uint32_t last_step_ms = 0U;
+    uint32_t steps = 0U;
+    uint16_t cadence = 0U;
+    uint8_t  activity = 0U;
+    uint8_t  triggered = 0U;
+    uint8_t  first_sample = 1U;
+    uint8_t  fail_cnt = 0U;
+
+    (void)pvParameters;
+
+    g_mpu_task = xTaskGetCurrentTaskHandle();
+
+    g_ui.mpu_ok   = 0U;
+    g_ui.steps    = 0U;
+    g_ui.cadence  = 0U;
+    g_ui.accel_mg = 1000U;
+    g_ui.activity = 0U;
+
+    /* 初始化失败则每秒重试，模块插上后自动恢复 */
+    while (MPU6050_Init() != 0U)
+    {
+        g_ui.mpu_ok = 0U;
+        vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+    g_ui.mpu_ok = 1U;
+    (void)ulTaskNotifyTake(pdTRUE, 0U);
+    EXTI_ClearITPendingBit(MPU6050_INT_EXTI_LINE);
+
+    for (;;)
+    {
+        /* 阻塞等待 INT 数据就绪通知（50Hz）；超时则兜底读一次 */
+        (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(MPU_INT_TIMEOUT_MS));
+        now_ms = (uint32_t)xTaskGetTickCount();
+
+        if (MPU6050_ReadAccelMg(&mag_mg) == 0U)
         {
-            p = line;
-            p = Append_Str(p, "\r\n[DHT11] read fail: ");
-            p = Append_Str(p, DHT11_ErrString(status));
-            p = Append_Str(p, "\r\n");
-            *p = '\0';
-            UART_Print(line);
+            fail_cnt = 0U;
+            g_ui.mpu_ok = 1U;
+            g_ui.accel_mg = mag_mg;
+
+            if (first_sample != 0U)
+            {
+                first_sample = 0U;
+                grav_mg = (int32_t)mag_mg;
+                dyn_f   = 0;
+            }
+            else
+            {
+                /* 慢速低通估计重力基线（约 0.6s），剩下的是运动冲击分量 */
+                grav_mg += ((int32_t)mag_mg - grav_mg) / 32;
+                dyn_mg = (int32_t)mag_mg - grav_mg;
+                dyn_f += (dyn_mg - dyn_f) / 2;
+
+                if (triggered == 0U)
+                {
+                    if (dyn_f >= PED_STEP_HIGH_MG)
+                    {
+                        triggered = 1U;
+                    }
+                }
+                else if (dyn_f <= PED_STEP_LOW_MG)
+                {
+                    /* 完成一次“冲高 -> 回落”的步态脉冲 */
+                    triggered = 0U;
+                    if ((now_ms - last_step_ms) >= PED_MIN_STEP_MS)
+                    {
+                        if (last_step_ms != 0U)
+                        {
+                            uint32_t interval = now_ms - last_step_ms;
+                            if (interval < 2000U)
+                            {
+                                cadence = (uint16_t)(60000UL / interval);
+                                if (cadence > 240U)
+                                {
+                                    cadence = 240U;
+                                }
+                            }
+                        }
+                        last_step_ms = now_ms;
+                        steps++;
+                        g_ui.steps = steps;
+                    }
+                }
+            }
         }
         else
         {
-            p = line;
-            p = Append_Str(p, "\r\n[DHT11] Temp=");
-            p = Append_UInt(p, data.temp_int);
-            p = Append_Str(p, ".");
-            p = Append_UInt(p, data.temp_dec);
-            p = Append_Str(p, " C   Humi=");
-            p = Append_UInt(p, data.humi_int);
-            p = Append_Str(p, ".");
-            p = Append_UInt(p, data.humi_dec);
-            p = Append_Str(p, " %RH\r\n");
-            *p = '\0';
-            UART_Print(line);
+            fail_cnt++;
+            if (fail_cnt >= 10U)        /* 连续约 500ms 读失败，尝试重新初始化 */
+            {
+                fail_cnt = 0U;
+                g_ui.mpu_ok = 0U;
+                g_ui.cadence = 0U;
+                g_ui.activity = 0U;
+                if (MPU6050_Init() == 0U)
+                {
+                    g_ui.mpu_ok = 1U;
+                    first_sample = 1U;
+                    triggered = 0U;
+                    grav_mg = 1000;
+                    dyn_f = 0;
+                    (void)ulTaskNotifyTake(pdTRUE, 0U);
+                    EXTI_ClearITPendingBit(MPU6050_INT_EXTI_LINE);
+                }
+                else
+                {
+                    (void)ulTaskNotifyTake(pdTRUE, 0U);
+                    vTaskDelay(pdMS_TO_TICKS(1000));
+                }
+            }
         }
 
-        vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(DHT11_PERIOD_MS));
+        /* 2 秒没有新步：步频清零，状态回到静止 */
+        if ((last_step_ms == 0U) || ((now_ms - last_step_ms) > PED_IDLE_MS))
+        {
+            cadence  = 0U;
+            activity = 0U;
+        }
+        else if (cadence >= 160U)
+        {
+            activity = 2U;
+        }
+        else
+        {
+            activity = 1U;
+        }
+
+        g_ui.cadence  = cadence;
+        g_ui.activity = activity;
     }
 }
 
@@ -820,6 +1074,24 @@ void EXTI15_10_IRQHandler(void)
         if (KEY2_DOWN())
         {
             s_key2_flag = 1;
+        }
+    }
+}
+
+/**
+  * @brief  EXTI9_5 中断：MPU6050 INT（PB6），数据就绪时通知计步任务
+  */
+void EXTI9_5_IRQHandler(void)
+{
+    if (EXTI_GetITStatus(MPU6050_INT_EXTI_LINE) != RESET)
+    {
+        EXTI_ClearITPendingBit(MPU6050_INT_EXTI_LINE);
+
+        if (g_mpu_task != NULL)
+        {
+            BaseType_t woken = pdFALSE;
+            vTaskNotifyGiveFromISR(g_mpu_task, &woken);
+            portYIELD_FROM_ISR(woken);
         }
     }
 }

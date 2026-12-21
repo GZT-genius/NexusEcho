@@ -8,11 +8,12 @@
 /* ==========================================================================
  * 直接写屏的双页面仪表盘（240 x 320，RGB565）
  *
- * 四个页面内容互不重复：
+ * 五个页面内容互不重复：
  *   PAGE 1「科技首页」    ：HUD 雷达环、芯片图标、信号波形屏保画面
  *   PAGE 2「时间 + 环境」：当前时间/日期 + DHT11 温湿度大数字
  *   PAGE 3「系统状态」    ：LED / BEEP / CMD / KEY + 板卡信息
  *   PAGE 4「操作指南」    ：串口命令表 + 按键/电容键操作说明
+ *   PAGE 5「计步器」      ：MPU6050 步数大数字、目标进度、步频、加速度、状态
  *
  * 翻页由电容按键 TPAD1（PA1 / TIM5_CH2）或电阻触摸屏 XPT2046 轻触触发，
  * 触发一次翻一页；页面不会自动循环，不操作永远停在当前页。
@@ -58,14 +59,14 @@ static const char *const s_week_names[7] =
     "SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"
 };
 
-static const char *const s_page_labels[4] =
+static const char *const s_page_labels[5] =
 {
-    "PAGE 1/4", "PAGE 2/4", "PAGE 3/4", "PAGE 4/4"
+    "PAGE 1/5", "PAGE 2/5", "PAGE 3/5", "PAGE 4/5", "PAGE 5/5"
 };
 
 static UI_State_t s_prev;
 static uint8_t    s_first = 1U;
-static uint8_t    s_page  = 0U;       /* 0=PAGE 1 时间/环境, 1=PAGE 2 系统状态 */
+static uint8_t    s_page  = 0U;       /* 0~4：科技首页/时间环境/系统状态/操作指南/计步器 */
 static uint32_t   s_last_epoch = 0xFFFFFFFFUL;
 
 /* ============================ 文字与格式化 ============================ */
@@ -197,6 +198,50 @@ static void UI_FmtValue(char *buf, uint8_t v_int, uint8_t v_dec)
 
 /* ============================ 公共元素 ============================ */
 
+static void UI_FmtSteps(char *buf, uint32_t steps)
+{
+    uint8_t i;
+    if (steps > 999999UL)
+    {
+        steps = 999999UL;
+    }
+    for (i = 6U; i > 0U; i--)
+    {
+        buf[i - 1U] = (char)('0' + (steps % 10U));
+        steps /= 10U;
+    }
+    buf[6] = '\0';
+}
+
+static void UI_FmtCadence(char *buf, uint16_t cadence)
+{
+    if (cadence > 999U)
+    {
+        cadence = 999U;
+    }
+    buf[0] = (char)('0' + (cadence / 100U));
+    buf[1] = (char)('0' + ((cadence / 10U) % 10U));
+    buf[2] = (char)('0' + (cadence % 10U));
+    buf[3] = '\0';
+}
+
+static void UI_FmtAccelMg(char *buf, uint16_t mg)
+{
+    uint16_t g;
+    uint16_t frac;
+    if (mg > 9990U)
+    {
+        mg = 9990U;
+    }
+    g = (uint16_t)(mg / 1000U);
+    frac = (uint16_t)((mg % 1000U) / 10U);
+    buf[0] = (char)('0' + g);
+    buf[1] = '.';
+    buf[2] = (char)('0' + (frac / 10U));
+    buf[3] = (char)('0' + (frac % 10U));
+    buf[4] = '\0';
+}
+
 static void UI_DrawCard(uint16_t x0, uint16_t y0, uint16_t x1, uint16_t y1)
 {
     ILI9341_FillRect(x0, y0, x1, y1, C_CARD);
@@ -211,7 +256,7 @@ static void UI_DrawHeader(void)
     ILI9341_FillRect(0U, 0U, 239U, 25U, C_HEAD_TOP);
     ILI9341_FillRect(0U, 26U, 239U, 27U, C_ACCENT);
     UI_DrawText(8, 7, "STM32 MONITOR", C_TEXT, C_HEAD_TOP, 1U);
-    UI_DrawTextRight(231, 7, s_page_labels[s_page % 4U],
+    UI_DrawTextRight(231, 7, s_page_labels[s_page % 5U],
                      C_ACCENT, C_HEAD_TOP, 1U);
 }
 
@@ -223,7 +268,7 @@ static void UI_DrawTouchButton(void)
     ILI9341_FillRect(8U, 270U, 8U, 288U, C_ACCENT);
     ILI9341_FillRect(231U, 270U, 231U, 288U, C_ACCENT);
     UI_DrawTextCenter(120, 274,
-                      (s_page == 3U) ? "TPAD/TOUCH: BACK TO PAGE 1" : "TPAD/TOUCH: NEXT PAGE",
+                      (s_page == 4U) ? "TPAD/TOUCH: BACK TO PAGE 1" : "TPAD/TOUCH: NEXT PAGE",
                       C_ACCENT, C_CARD, 1U);
 }
 
@@ -582,6 +627,32 @@ static void UI_DrawPage3Static(void)
     UI_DrawTouchButton();
 }
 
+/* ============================ PAGE 5 计步器静态布局 ============================ */
+
+static void UI_DrawPage4Static(void)
+{
+    /* ---- 步数主卡片 ---- */
+    UI_DrawCard(8U, 32U, 231U, 168U);
+    ILI9341_FillRect(9U, 33U, 11U, 167U, C_ACCENT);
+    UI_DrawText(16, 37, "PEDOMETER", C_ACCENT, C_CARD, 1U);
+    UI_DrawTextRight(223, 37, "MPU6050", C_MUTED, C_CARD, 1U);
+    ILI9341_FillRect(16U, 52U, 223U, 52U, C_BORDER);
+    UI_DrawTextCenter(120, 102, "STEPS", C_ACCENT, C_CARD, 2U);
+
+    /* ---- 步频 + 加速度卡片 ---- */
+    UI_DrawCard(8U, 174U, 231U, 224U);
+    ILI9341_FillRect(9U, 175U, 11U, 223U, C_ACCENT);
+    ILI9341_FillRect(120U, 180U, 120U, 218U, C_BORDER);
+    UI_DrawTextCenter(66, 180, "CADENCE/SPM", C_MUTED, C_CARD, 1U);
+    UI_DrawTextCenter(174, 180, "ACCEL (g)", C_MUTED, C_CARD, 1U);
+
+    /* ---- 传感器状态卡片 ---- */
+    UI_DrawCard(8U, 230U, 231U, 258U);
+    ILI9341_FillRect(9U, 231U, 11U, 257U, C_ACCENT);
+
+    UI_DrawTouchButton();
+}
+
 /* ============================ 动态区域 ============================ */
 
 static void UI_RedrawTimeCard(const RTC_DateTime_t *dt)
@@ -733,6 +804,118 @@ static void UI_RedrawKey(const UI_State_t *st)
     UI_DrawText(60, 138, txt, col, C_CARD, 1U);
 }
 
+static void UI_RedrawPedometerSteps(const UI_State_t *st)
+{
+    char     sbuf[8];
+    char     pbuf[6];
+    uint32_t pct;
+    uint32_t w;
+
+    UI_FmtSteps(sbuf, st->steps);
+    pct = (st->steps * 100UL) / 10000UL;
+    if (pct > 100UL)
+    {
+        pct = 100UL;
+    }
+    pbuf[0] = (char)('0' + (pct / 100UL));
+    pbuf[1] = (char)('0' + ((pct / 10UL) % 10UL));
+    pbuf[2] = (char)('0' + (pct % 10UL));
+    pbuf[3] = '%';
+    pbuf[4] = '\0';
+
+    /* 六位步数大数字 */
+    ILI9341_FillRect(16U, 56U, 223U, 99U, C_CARD);
+    if (st->mpu_ok != 0U)
+    {
+        UI_DrawTextCenter(120, 60, sbuf, C_TEXT, C_CARD, 3U);
+    }
+    else
+    {
+        UI_DrawTextCenter(120, 60, "------", C_MUTED, C_CARD, 3U);
+    }
+
+    /* 目标进度文字与进度条 */
+    ILI9341_FillRect(16U, 133U, 223U, 163U, C_CARD);
+    UI_DrawText(16, 136, "GOAL 10000", C_MUTED, C_CARD, 1U);
+    UI_DrawTextRight(223, 136, pbuf, C_ACCENT, C_CARD, 1U);
+
+    ILI9341_FillRect(16U, 152U, 223U, 162U, C_SLATE);
+    w = (st->steps * 204UL) / 10000UL;
+    if (w > 204UL)
+    {
+        w = 204UL;
+    }
+    if ((w > 0UL) && (st->mpu_ok != 0U))
+    {
+        ILI9341_FillRect(18U, 154U, (uint16_t)(18UL + w - 1UL), 160U, C_ACCENT);
+    }
+}
+
+static void UI_RedrawPedometerInfo(const UI_State_t *st)
+{
+    char        cbuf[4];
+    char        abuf[6];
+    const char *act_txt;
+    uint16_t    act_col;
+    const char *stat_txt;
+    uint16_t    stat_col;
+
+    if (st->mpu_ok != 0U)
+    {
+        UI_FmtCadence(cbuf, st->cadence);
+        UI_FmtAccelMg(abuf, st->accel_mg);
+        stat_txt = "MPU6050 ONLINE";
+        stat_col = C_GREEN;
+    }
+    else
+    {
+        cbuf[0] = '-'; cbuf[1] = '-'; cbuf[2] = '-'; cbuf[3] = '\0';
+        abuf[0] = '-'; abuf[1] = '.'; abuf[2] = '-'; abuf[3] = '-'; abuf[4] = '\0';
+        stat_txt = "MPU6050 OFFLINE";
+        stat_col = C_RED;
+    }
+
+    if (st->mpu_ok == 0U)
+    {
+        act_txt = "--";
+        act_col = C_MUTED;
+    }
+    else if (st->activity == 2U)
+    {
+        act_txt = "RUNNING";
+        act_col = C_AMBER;
+    }
+    else if (st->activity == 1U)
+    {
+        act_txt = "WALKING";
+        act_col = C_ACCENT;
+    }
+    else
+    {
+        act_txt = "IDLE";
+        act_col = C_MUTED;
+    }
+
+    /* 步频、合加速度数值 */
+    ILI9341_FillRect(16U, 194U, 118U, 221U, C_CARD);
+    UI_DrawTextCenter(66, 196, cbuf, C_TEXT, C_CARD, 2U);
+
+    ILI9341_FillRect(122U, 194U, 223U, 221U, C_CARD);
+    UI_DrawTextCenter(174, 196, abuf, C_TEXT, C_CARD, 2U);
+
+    /* 传感器状态 + 运动状态 */
+    ILI9341_FillRect(16U, 235U, 223U, 252U, C_CARD);
+    ILI9341_FillRect(18U, 240U, 25U, 247U, stat_col);
+    UI_DrawText(30, 238, stat_txt, stat_col, C_CARD, 1U);
+    UI_DrawTextRight(223, 238, act_txt, act_col, C_CARD, 1U);
+}
+
+static void UI_RedrawPedometer(const UI_State_t *st)
+{
+    UI_RedrawPedometerSteps(st);
+    UI_RedrawPedometerInfo(st);
+}
+
 static void UI_DrawPageStatic(void)
 {
     if (s_page == 0U)
@@ -747,9 +930,13 @@ static void UI_DrawPageStatic(void)
     {
         UI_DrawPage2Static();
     }
-    else
+    else if (s_page == 3U)
     {
         UI_DrawPage3Static();
+    }
+    else
+    {
+        UI_DrawPage4Static();
     }
 }
 
@@ -766,6 +953,8 @@ static void UI_Refresh(void)
     uint8_t         cmd_chg;
     uint8_t         key_chg;
     uint8_t         clock_chg;
+    uint8_t         ped_step_chg;
+    uint8_t         ped_info_chg;
 
     taskENTER_CRITICAL();
     cur.temp_int  = g_ui.temp_int;
@@ -780,6 +969,11 @@ static void UI_Refresh(void)
     cur.last_cmd  = g_ui.last_cmd;
     cur.key_last  = g_ui.key_last;
     cur.screen_on = g_ui.screen_on;
+    cur.mpu_ok    = g_ui.mpu_ok;
+    cur.activity  = g_ui.activity;
+    cur.cadence   = g_ui.cadence;
+    cur.accel_mg  = g_ui.accel_mg;
+    cur.steps     = g_ui.steps;
     taskEXIT_CRITICAL();
 
     RTC_GetDateTime(&dt, &epoch);
@@ -802,6 +996,10 @@ static void UI_Refresh(void)
             UI_RedrawBeep(&cur);
             UI_RedrawCmd(&cur);
             UI_RedrawKey(&cur);
+        }
+        else if (s_page == 4U)
+        {
+            UI_RedrawPedometer(&cur);
         }
         s_first = 0U;
     }
@@ -834,6 +1032,18 @@ static void UI_Refresh(void)
         if (beep_chg != 0U) { UI_RedrawBeep(&cur); }
         if (cmd_chg  != 0U) { UI_RedrawCmd(&cur);  }
         if (key_chg  != 0U) { UI_RedrawKey(&cur);  }
+    }
+    else if (s_page == 4U)
+    {
+        ped_step_chg = (uint8_t)((cur.steps != s_prev.steps) ||
+                                 (cur.mpu_ok != s_prev.mpu_ok));
+        ped_info_chg = (uint8_t)((cur.steps != s_prev.steps) ||
+                                 (cur.cadence != s_prev.cadence) ||
+                                 (cur.accel_mg != s_prev.accel_mg) ||
+                                 (cur.mpu_ok != s_prev.mpu_ok) ||
+                                 (cur.activity != s_prev.activity));
+        if (ped_step_chg != 0U) { UI_RedrawPedometerSteps(&cur); }
+        if (ped_info_chg != 0U) { UI_RedrawPedometerInfo(&cur);  }
     }
     /* PAGE 1 首页和 PAGE 4 说明页为静态画面，不需要定时刷新 */
 
@@ -886,7 +1096,7 @@ void GUI_Task(void *pvParameters)
             if ((flip_req != 0U) && (g_ui.screen_on != 0U))
             {
                 s_page++;
-                if (s_page >= 4U)
+                if (s_page >= 5U)
                 {
                     s_page = 0U;
                 }
