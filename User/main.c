@@ -6,9 +6,10 @@
 #include "bsp_beep.h"
 #include "bsp_led.h"
 #include "bsp_dht11.h"
+#include "app_ui.h"
 
 /* ==========================================================================
- * STM32F103ZE（野火指南者）FreeRTOS 五任务版
+ * STM32F103ZET6（野火指南者）FreeRTOS 五功能任务 + GUI 界面
  *
  *   FreeRTOS-Kernel V11.3.1（Libraries\FreeRTOS）
  *   移植层 portable/GCC/ARM_CM3（ARMClang 直接用 GCC 端口）
@@ -17,7 +18,7 @@
  *
  * 五个任务（各管一个功能，互不阻塞）：
  *   1. Key_Task    （优先级 2）按键控制：EXTI 中断置标志，任务每 10ms 查一次
- *                   KEY1 -> 蜂鸣器 SOS 开/关（切换）
+ *                   KEY1 短按 -> SOS 开/关，长按 1s -> 屏幕显示（背光）开/关
  *                   KEY2 -> 七色灯 开/关（切换）
  *   2. UART_Task   （优先级 3）串口控制：USART1 中断把字节放进接收队列，
  *                   任务阻塞等队列，收到字符就解析执行：
@@ -28,6 +29,8 @@
  *   4. BEEP_Task   （优先级 3）蜂鸣器响应：播放一轮 SOS 状态机，
  *                   每 10ms 推进一拍，播完自动停，也可随时中止
  *   5. DHT11_Task  （优先级 1）温湿度：每 1000ms 读一次 DHT11 并从串口打印
+ *   6. GUI_Task    （优先级 1）emWin 界面：ILI9341 + STemWin 仪表盘，每 150ms 刷新
+ *                  显示温湿度、七色灯颜色、SOS 状态、最近指令与按键
  *
  * 任务间通信：
  *   xLedQueue  （队列） 按键任务/串口任务 -> LED 任务，命令 '1' '2' 'T'
@@ -56,9 +59,11 @@
 #define DHT11_PERIOD_MS     1000        /* DHT11 采样周期 */
 #define SHOW_BANNER         1
 #define UART_RX_QUEUE_LEN   16
+#define KEY1_LONG_TICKS     100         /* KEY1 长按判定：100 × 10ms = 1s */
 
 /* 任务优先级（0 最低，configMAX_PRIORITIES-1 = 4 最高） */
 #define PRIO_DHT11          1
+#define PRIO_GUI            1
 #define PRIO_KEY            2
 #define PRIO_LED            2
 #define PRIO_UART           3
@@ -70,6 +75,7 @@
 #define STACK_LED           160
 #define STACK_BEEP          160
 #define STACK_DHT11         320
+#define STACK_GUI           1024        /* emWin 调用层次较深，栈给 4KB */
 
 /* ------------------------------ 按键引脚 ------------------------------ */
 #define KEY1_PORT       GPIOA
@@ -96,6 +102,9 @@ static QueueHandle_t     xLedQueue     = NULL;  /* 发给 LED 任务：'1' '2' 'T' */
 static QueueHandle_t     xBeepQueue    = NULL;  /* 发给蜂鸣器任务：'3' '4' 'T' '0' */
 static QueueHandle_t     xUartRxQueue  = NULL;  /* 串口中断发来的单字节 */
 static SemaphoreHandle_t xUartTxMutex  = NULL;  /* 串口发送互斥量 */
+
+/* --------------------- 屏幕界面共享状态（各任务写，GUI 任务读） ----------------- */
+volatile UI_State_t g_ui;
 
 /* --------------------- 按键中断标志（中断写，任务读） ----------------- */
 static volatile uint8_t  s_key1_flag = 0;
@@ -171,6 +180,9 @@ int main(void)
     LED_Init();             /* PB5/PB0/PB1 推挽输出，七色全灭 */
     DHT11_Init();           /* PE6 单总线，打开 DWT 微秒计时 */
 
+    /* 屏幕默认点亮；KEY1 在切换 SOS 的同时切换这个位（背光 开/关） */
+    g_ui.screen_on = 1U;
+
     /* 先创建通信对象，再开串口中断（中断里要用 xUartRxQueue） */
     xLedQueue    = xQueueCreate(8, sizeof(char));
     xBeepQueue   = xQueueCreate(8, sizeof(char));
@@ -189,7 +201,7 @@ int main(void)
 #if SHOW_BANNER
     UART_SendString("\r\n=== STM32F103 | FreeRTOS 5 tasks | USART1 115200 ===\r\n");
     UART_SendString("1:LED ON(7 colors / 500ms)  2:LED OFF  3:SOS  4:BEEP OFF  0:ALL OFF\r\n");
-    UART_SendString("KEY1: SOS on/off            KEY2: LED on/off\r\n");
+    UART_SendString("KEY1: short=SOS, hold=LCD   KEY2: LED on/off\r\n");
 #endif
 
     /* 创建五个功能任务 */
@@ -198,6 +210,7 @@ int main(void)
     if (xTaskCreate(LED_Task,   "LED",   STACK_LED,   NULL, PRIO_LED,   NULL) != pdPASS) while (1);
     if (xTaskCreate(BEEP_Task,  "BEEP",  STACK_BEEP,  NULL, PRIO_BEEP,  NULL) != pdPASS) while (1);
     if (xTaskCreate(DHT11_Task, "DHT11", STACK_DHT11, NULL, PRIO_DHT11, NULL) != pdPASS) while (1);
+    if (xTaskCreate(GUI_Task,   "GUI",   STACK_GUI,   NULL, PRIO_GUI,   NULL) != pdPASS) while (1);
 
     /* 启动调度器，之后永远不会返回 */
     vTaskStartScheduler();
@@ -210,13 +223,16 @@ int main(void)
 /**
   * @brief  按键任务：每 10ms 查一次中断标志，处理 KEY1 / KEY2
   * @note   中断里只置标志；这里用「按下锁定、松手解锁」消抖。
-  *         KEY1 发 'T' 给蜂鸣器任务（SOS 开/关切换）
-  *         KEY2 发 'T' 给 LED 任务（七色灯 开/关切换）
+  *         KEY1 短按（松手时判定）：发 'T' 给蜂鸣器任务，SOS 开/关
+  *         KEY1 长按 1s：只切换屏幕显示（背光）开/关，不触发 SOS
+  *         KEY2 短按：发 'T' 给 LED 任务，七色灯 开/关
   */
 static void Key_Task(void *pvParameters)
 {
     uint8_t    lock1 = 0;
     uint8_t    lock2 = 0;
+    uint8_t    long_sent = 0;       /* KEY1 本次长按是否已触发切屏 */
+    uint8_t    hold_cnt = 0;        /* KEY1 按住计数，10ms 加 1 */
     uint8_t    flag1;
     uint8_t    flag2;
     TickType_t last_wake = xTaskGetTickCount();
@@ -233,20 +249,57 @@ static void Key_Task(void *pvParameters)
         s_key2_flag = 0;
         taskEXIT_CRITICAL();
 
+        /* ---------- KEY1：短按 = SOS 开/关；长按 1s = 屏幕显示（背光）开/关 ---------- */
         if ((flag1 != 0) && (lock1 == 0))
         {
-            lock1 = 1;
-            Send_BeepCmd('T');              /* KEY1：SOS 开/关 */
-        }
-        if (KEY1_DOWN() == 0)
-        {
-            lock1 = 0;
+            lock1     = 1;
+            hold_cnt  = 0;
+            long_sent = 0;
         }
 
+        if (lock1 != 0)
+        {
+            if (KEY1_DOWN() != 0)
+            {
+                /* 还按着：累计时间，到 1s 只切屏幕，不触发 SOS */
+                if ((long_sent == 0) && (hold_cnt < KEY1_LONG_TICKS))
+                {
+                    hold_cnt++;
+                    if (hold_cnt >= KEY1_LONG_TICKS)
+                    {
+                        long_sent = 1;
+                        g_ui.screen_on ^= 1U;
+                        g_ui.key_last = 3;
+
+                        if (g_ui.screen_on != 0U)
+                        {
+                            UART_Print("\r\n[KEY1] LCD ON\r\n");
+                        }
+                        else
+                        {
+                            UART_Print("\r\n[KEY1] LCD OFF\r\n");
+                        }
+                    }
+                }
+            }
+            else
+            {
+                /* 松手：没到 1s 才算短按，切换 SOS */
+                lock1 = 0;
+                if (long_sent == 0)
+                {
+                    Send_BeepCmd('T');
+                    g_ui.key_last = 1;
+                }
+            }
+        }
+
+        /* ---------- KEY2：七色灯 开/关（原逻辑不变） ---------- */
         if ((flag2 != 0) && (lock2 == 0))
         {
             lock2 = 1;
             Send_LedCmd('T');               /* KEY2：七色灯 开/关 */
+            g_ui.key_last = 2;
         }
         if (KEY2_DOWN() == 0)
         {
@@ -299,6 +352,11 @@ static void Send_BeepCmd(char cmd)
   */
 static void Handle_Command(char ch)
 {
+    if ((ch != '\r') && (ch != '\n') && (ch != ' ') && (ch != '\t'))
+    {
+        g_ui.last_cmd = (uint8_t)ch;
+    }
+
     switch (ch)
     {
         case '1':                       /* 七色灯亮 */
@@ -351,6 +409,7 @@ static void LED_Show(uint8_t idx)
         idx = 0;
     }
 
+    g_ui.led_idx = idx;
     LED_SetColor(s_Rainbow[idx].r, s_Rainbow[idx].g, s_Rainbow[idx].b);
 }
 
@@ -381,6 +440,7 @@ static void LED_Task(void *pvParameters)
                     on         = 1;
                     idx        = 0;
                     LED_Show(idx);
+                    g_ui.led_on  = 1;
                     next_tick  = xTaskGetTickCount() + period;
 
                     if (cmd == 'T')
@@ -404,6 +464,7 @@ static void LED_Task(void *pvParameters)
                 {
                     LED_Off();
                     on = 0;
+                    g_ui.led_on = 0;
 
                     if (cmd == 'T')
                     {
@@ -414,6 +475,7 @@ static void LED_Task(void *pvParameters)
                 {
                     idx       = 0;
                     LED_Show(idx);
+                    g_ui.led_on = 1;
                     next_tick = xTaskGetTickCount() + period;
                 }
             }
@@ -517,6 +579,8 @@ static void BEEP_Task(void *pvParameters)
 
     for (;;)
     {
+        g_ui.beep_on = playing;
+
         if (playing == 0)
         {
             /* 空闲：无限期阻塞等指令 */
@@ -633,6 +697,20 @@ static void DHT11_Task(void *pvParameters)
     for (;;)
     {
         status = DHT11_Read(&data);
+
+        if (status == DHT11_OK)
+        {
+            g_ui.temp_int = data.temp_int;
+            g_ui.temp_dec = data.temp_dec;
+            g_ui.humi_int = data.humi_int;
+            g_ui.humi_dec = data.humi_dec;
+            g_ui.dht_has  = 1;
+            g_ui.dht_ok   = 1;
+        }
+        else
+        {
+            g_ui.dht_ok = 0;
+        }
 
         if (status != DHT11_OK)
         {
