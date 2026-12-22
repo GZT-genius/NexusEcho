@@ -1078,6 +1078,33 @@ void GUI_Task(void *pvParameters)
         vTaskDelay(pdMS_TO_TICKS(20));
         tick++;
 
+        /* ---- 远程命令翻页（手机 MQTT 下发 page1~page5 / next） ---- */
+        {
+            uint8_t req = g_ui.page_req;
+            if (req != 0xFFU)
+            {
+                g_ui.page_req = 0xFFU;
+                if (req == 0xFEU)
+                {
+                    s_page++;
+                    if (s_page >= 5U)
+                    {
+                        s_page = 0U;
+                    }
+                    s_first = 1U;
+                }
+                else if (req < 5U)
+                {
+                    s_page = req;
+                    s_first = 1U;
+                }
+                if ((g_ui.screen_on != 0U) && (s_first != 0U))
+                {
+                    UI_Refresh();
+                }
+            }
+        }
+
         /* ---- 翻页：电容按键 TPAD1 或触摸屏 XPT2046 轻触，一次只翻一页 ---- */
         {
             uint8_t flip_req = 0U;

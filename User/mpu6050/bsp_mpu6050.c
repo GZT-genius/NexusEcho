@@ -51,7 +51,7 @@ static void MPU_I2C_Init(void)
     SDA_HIGH();
 }
 
-/* INT 引脚：PB6 上拉输入 + EXTI6 下降沿中断（MPU6050 开漏低有效，数据就绪拉低 50us） */
+/* INT 引脚：PB12 上拉输入 + EXTI12 下降沿中断（MPU6050 开漏低有效，数据就绪拉低 50us） */
 void MPU6050_INT_Init(void)
 {
     GPIO_InitTypeDef GPIO_InitStructure;
@@ -322,7 +322,7 @@ uint8_t MPU6050_Init(void)
     }
 
     /* INT 引脚：低电平有效、开漏输出、50us 脉冲；使能数据就绪中断
-     * 开漏低有效可避免 PB6 板载 I2C EEPROM 上拉电阻把高有效脉冲淹没 */
+     * 开漏低有效，PB12 内部上拉即可可靠检测下降沿 */
     if (MPU_WriteReg(REG_INT_PIN_CFG, 0xC0U) != 0U)
     {
         return 7U;

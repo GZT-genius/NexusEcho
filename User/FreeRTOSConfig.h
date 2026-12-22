@@ -19,7 +19,7 @@
 #define configUSE_TICK_HOOK                     0
 #define configMAX_PRIORITIES                    ( 5 )
 #define configMINIMAL_STACK_SIZE                ( ( unsigned short ) 128 )   /* 128 ×Ö = 512 ×Ö½Ú */
-#define configTOTAL_HEAP_SIZE                   ( ( size_t ) ( 16 * 1024 ) )  /* heap_4£¬16KB */
+#define configTOTAL_HEAP_SIZE                   ( ( size_t ) ( 24 * 1024 ) )  /* heap_4£¬24KB£¨GUI/MQTT Õ»¼Ó´ó£© */
 #define configMAX_TASK_NAME_LEN                 ( 16 )
 #define configIDLE_SHOULD_YIELD                 1
 #define configUSE_TASK_NOTIFICATIONS            1

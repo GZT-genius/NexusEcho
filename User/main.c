@@ -7,7 +7,10 @@
 #include "bsp_led.h"
 #include "bsp_dht11.h"
 #include "bsp_mpu6050.h"
+#include "bsp_usart3.h"
+#include "app_mqtt.h"
 #include "app_ui.h"
+#include <string.h>
 
 /* ==========================================================================
  * STM32F103ZET6（野火指南者）FreeRTOS 五功能任务 + GUI 界面
@@ -47,8 +50,10 @@
  *   按键   KEY1=PA0，KEY2=PC13，4.7K 下拉，按下接 3V3，上升沿触发
  *   串口   USART1 PA9(TX)/PA10(RX)，115200 8-N-1，板载 CH340
  *   DHT11  PE6 单总线
- *   MPU6050 软件 I2C：SCL=PB8，SDA=PB9，INT=PB6（EXTI6；VCC=3V3，GND=GND，AD0=GND）
- *   注：PB0 是绿灯且与 KEY1(PA0) 共用 EXTI0，INT 不能接 PB0
+ *   USART3 PB10(TX)/PB11(RX)：接板载 ESP8266（跳帽连通），供 MQTT/AT 使用
+ *   板载 ESP8266 控制：PB8=CH-PD/EN（高电平使能），PB9=RST（低电平复位）
+ *   MPU6050 软件 I2C：SCL=PB6，SDA=PB7（与板载 EEPROM 共用 I2C1），INT=PB12（EXTI12）
+ *   （VCC=3V3，GND=GND，AD0=GND；PB8/PB9 留给 ESP8266）
  *
  * 中断优先级：NVIC 分组 4（4 位抢占）。
  *   SysTick/PendSV = 15（FreeRTOS 内核用最低优先级）
@@ -79,6 +84,7 @@
 #define PRIO_LED            2
 #define PRIO_UART           3
 #define PRIO_BEEP           3
+#define PRIO_MQTT           2
 
 /* 任务栈大小（单位：字，1 字 = 4 字节），都留了足够余量 */
 #define STACK_KEY           160
@@ -87,7 +93,8 @@
 #define STACK_BEEP          160
 #define STACK_DHT11         320
 #define STACK_MPU           256
-#define STACK_GUI           1024        /* emWin 调用层次较深，栈给 4KB */
+#define STACK_GUI           1536        /* emWin 调用层次较深，栈给 6KB */
+#define STACK_MQTT          1024        /* MQTT 任务栈（含 AT 命令/下行解析缓冲），4KB */
 
 /* ------------------------------ 按键引脚 ------------------------------ */
 #define KEY1_PORT       GPIOA
@@ -198,6 +205,7 @@ int main(void)
 
     /* 屏幕默认点亮；KEY1 在切换 SOS 的同时切换这个位（背光 开/关） */
     g_ui.screen_on = 1U;
+    g_ui.page_req  = 0xFFU;     /* 无远程翻页请求 */
 
     /* 先创建通信对象，再开串口中断（中断里要用 xUartRxQueue） */
     xLedQueue    = xQueueCreate(8, sizeof(char));
@@ -212,8 +220,9 @@ int main(void)
     }
 
     UART1_Init();           /* USART1 115200，开 RXNE 中断 */
+    USART3_Init(USART3_BAUDRATE); /* PB10/PB11 USART3 115200，ESP8266/MQTT 通信 */
     KEY_EXTI_Init();        /* PA0 / PC13 配置为 EXTI 上升沿中断 */
-    MPU6050_INT_Init();     /* PB6 配置为 EXTI6 上升沿中断（MPU6050 INT） */
+    MPU6050_INT_Init();     /* PB12 配置为 EXTI12 下降沿中断（MPU6050 INT） */
 
 #if SHOW_BANNER
     UART_SendString("\r\n=== STM32F103 | FreeRTOS 7 tasks | USART1 115200 ===\r\n");
@@ -229,6 +238,9 @@ int main(void)
     if (xTaskCreate(DHT11_Task, "DHT11", STACK_DHT11, NULL, PRIO_DHT11, NULL) != pdPASS) while (1);
     if (xTaskCreate(MPU6050_Task,"MPU",  STACK_MPU,   NULL, PRIO_MPU,   NULL) != pdPASS) while (1);
     if (xTaskCreate(GUI_Task,   "GUI",   STACK_GUI,   NULL, PRIO_GUI,   NULL) != pdPASS) while (1);
+#if MQTT_ENABLE
+    if (xTaskCreate(MQTT_AppTask,"MQTT",  STACK_MQTT,  NULL, PRIO_MQTT,  NULL) != pdPASS) while (1);
+#endif
 
     /* 启动调度器，之后永远不会返回 */
     vTaskStartScheduler();
@@ -593,6 +605,7 @@ static void BEEP_Task(void *pvParameters)
 {
     char       cmd;
     uint8_t    playing   = 0;
+    uint8_t    continuous = 0;      /* 1 = 蜂鸣器常响（MQTT 下发 buzzer:true） */
     uint8_t    idx       = 0;
     uint16_t   cnt       = 0;
     uint16_t   run       = 0;
@@ -603,9 +616,9 @@ static void BEEP_Task(void *pvParameters)
 
     for (;;)
     {
-        g_ui.beep_on = playing;
+        g_ui.beep_on = (uint8_t)(((playing != 0) || (continuous != 0)) ? 1U : 0U);
 
-        if (playing == 0)
+        if ((playing == 0) && (continuous == 0))
         {
             /* 空闲：无限期阻塞等指令 */
             if (xQueueReceive(xBeepQueue, &cmd, portMAX_DELAY) == pdTRUE)
@@ -628,6 +641,51 @@ static void BEEP_Task(void *pvParameters)
                     vTaskDelayUntil(&last_wake, step);
                     SOS_Step(&idx, &cnt, &run, &playing);
                 }
+                else if (cmd == 'B')
+                {
+                    /* 蜂鸣器常响：一直响，直到收到 '4'/'0'/'b'/'T' */
+                    BEEP_ON();
+                    continuous = 1;
+                    last_wake  = xTaskGetTickCount();
+                }
+            }
+        }
+        else if (continuous != 0)
+        {
+            /* 常响中：每 10ms 查一次队列 */
+            while (xQueueReceive(xBeepQueue, &cmd, 0) == pdTRUE)
+            {
+                if ((cmd == '4') || (cmd == '0') || (cmd == 'b') || (cmd == 'T'))
+                {
+                    BEEP_OFF();
+                    continuous = 0;
+                }
+                else if (cmd == '3')
+                {
+                    /* 常响切到 SOS 一轮 */
+                    continuous = 0;
+                    BEEP_ON();
+                    playing   = 1;
+                    idx       = 0;
+                    cnt       = (uint16_t)(s_SOS[0] / SOS_TICK_MS);
+                    run       = 0;
+                    last_wake = xTaskGetTickCount();
+                }
+                else if (cmd == 'B')
+                {
+                    BEEP_ON();
+                    continuous = 1;
+                }
+            }
+
+            if (continuous != 0)
+            {
+                vTaskDelayUntil(&last_wake, step);
+            }
+            else if (playing != 0)
+            {
+                vTaskDelayUntil(&last_wake, step);
+                SOS_Step(&idx, &cnt, &run, &playing);
             }
         }
         else
@@ -635,7 +693,7 @@ static void BEEP_Task(void *pvParameters)
             /* 播放中：不阻塞地把队列里的指令全部取出来处理 */
             while (xQueueReceive(xBeepQueue, &cmd, 0) == pdTRUE)
             {
-                if ((cmd == '4') || (cmd == '0') || (cmd == 'T'))
+                if ((cmd == '4') || (cmd == '0') || (cmd == 'T') || (cmd == 'b'))
                 {
                     BEEP_OFF();
                     playing = 0;
@@ -644,6 +702,15 @@ static void BEEP_Task(void *pvParameters)
                     {
                         UART_Print("\r\n[KEY1] SOS OFF\r\n");
                     }
+                }
+                else if (cmd == 'B')
+                {
+                    /* SOS 播放中切到常响 */
+                    BEEP_OFF();
+                    playing    = 0;
+                    continuous = 1;
+                    BEEP_ON();
+                    last_wake  = xTaskGetTickCount();
                 }
                 else if (cmd == '3')
                 {
@@ -1063,10 +1130,13 @@ void EXTI0_IRQHandler(void)
 }
 
 /**
-  * @brief  EXTI15_10 中断：KEY2（PC13）
+  * @brief  EXTI15_10 中断：KEY2（PC13）+ MPU6050 INT（PB12）
+  * @note   PB12 与 PC13 都落在 EXTI15_10 入口，分别判断各自标志
   */
 void EXTI15_10_IRQHandler(void)
 {
+    BaseType_t woken = pdFALSE;
+
     if (EXTI_GetITStatus(KEY2_EXTI_LINE) != RESET)
     {
         EXTI_ClearITPendingBit(KEY2_EXTI_LINE);
@@ -1076,24 +1146,18 @@ void EXTI15_10_IRQHandler(void)
             s_key2_flag = 1;
         }
     }
-}
 
-/**
-  * @brief  EXTI9_5 中断：MPU6050 INT（PB6），数据就绪时通知计步任务
-  */
-void EXTI9_5_IRQHandler(void)
-{
     if (EXTI_GetITStatus(MPU6050_INT_EXTI_LINE) != RESET)
     {
         EXTI_ClearITPendingBit(MPU6050_INT_EXTI_LINE);
 
         if (g_mpu_task != NULL)
         {
-            BaseType_t woken = pdFALSE;
             vTaskNotifyGiveFromISR(g_mpu_task, &woken);
-            portYIELD_FROM_ISR(woken);
         }
     }
+
+    portYIELD_FROM_ISR(woken);
 }
 
 /* ============================== 串口 ============================== */
@@ -1169,6 +1233,287 @@ static void UART_Print(const char *str)
     xSemaphoreGive(xUartTxMutex);
 }
 
+/* 给 MQTT 等其它模块打印调试日志用（复用互斥量，保证一行不被打断） */
+void App_UART_Print(const char *str)
+{
+    UART_Print(str);
+}
+
+/* 手机 MQTT 下行命令：不区分大小写比较两个字符串 */
+static uint8_t Cmd_Equals(const char *a, const char *b)
+{
+    char ca;
+    char cb;
+
+    while ((*a != '\0') && (*b != '\0'))
+    {
+        ca = *a;
+        cb = *b;
+        if ((ca >= 'A') && (ca <= 'Z'))
+        {
+            ca = (char)(ca + ('a' - 'A'));
+        }
+        if ((cb >= 'A') && (cb <= 'Z'))
+        {
+            cb = (char)(cb + ('a' - 'A'));
+        }
+        if (ca != cb)
+        {
+            return 0U;
+        }
+        a++;
+        b++;
+    }
+    return (uint8_t)((*a == '\0') && (*b == '\0'));
+}
+
+/* ThingsCloud 属性下发 JSON 解析：按 key 找值，支持一条消息带多个属性 */
+static const char *Json_Value(const char *json, const char *key)
+{
+    char        pat[24];
+    const char *p;
+    const char *v;
+    uint8_t     klen = 0U;
+
+    while ((key[klen] != '\0') && (klen < 20U))
+    {
+        klen++;
+    }
+    pat[0] = '"';
+    memcpy(&pat[1], key, klen);
+    pat[klen + 1U] = '"';
+    pat[klen + 2U] = '\0';
+
+    p = strstr(json, pat);
+    if (p == 0)
+    {
+        return 0;
+    }
+    v = strchr(p + klen + 2U, ':');
+    if (v == 0)
+    {
+        return 0;
+    }
+    v++;
+    while ((*v == ' ') || (*v == '\t'))
+    {
+        v++;
+    }
+    return v;
+}
+
+/* 解析布尔值：true / false / 1 / 0；找到并合法返回 1 */
+static uint8_t Json_GetBool(const char *json, const char *key, uint8_t *out)
+{
+    const char *v = Json_Value(json, key);
+
+    if (v == 0)
+    {
+        return 0U;
+    }
+    if ((strncmp(v, "true", 4U) == 0) || (*v == '1'))
+    {
+        *out = 1U;
+        return 1U;
+    }
+    if ((strncmp(v, "false", 5U) == 0) || (*v == '0'))
+    {
+        *out = 0U;
+        return 1U;
+    }
+    return 0U;
+}
+
+/* 解析整数；找到并合法返回 1 */
+static uint8_t Json_GetInt(const char *json, const char *key, int32_t *out)
+{
+    const char *v = Json_Value(json, key);
+    int32_t     val = 0;
+    uint8_t     neg = 0U;
+    uint8_t     digits = 0U;
+
+    if (v == 0)
+    {
+        return 0U;
+    }
+    if (*v == '-')
+    {
+        neg = 1U;
+        v++;
+    }
+    while ((*v >= '0') && (*v <= '9'))
+    {
+        val = (val * 10) + (int32_t)(*v - '0');
+        v++;
+        digits = 1U;
+    }
+    if (digits == 0U)
+    {
+        return 0U;
+    }
+    *out = (neg != 0U) ? -val : val;
+    return 1U;
+}
+
+/**
+  * @brief  执行手机通过 MQTT 下发的控制命令（由 MQTT_AppTask 调用）
+  *   支持：ThingsCloud 属性 JSON {"led":true} / {"sos":true} / {"buzzer":true} / {"page":3}，
+  *         以及 led_on/1、led_off/2、sos/3、beep_off/4、all_off/0、
+  *         next/page、page1~page5、p1~p5、screen_on、screen_off、screen
+  */
+void App_RemoteCommand(const char *cmd)
+{
+    uint8_t led = 0U;
+
+    if ((cmd == 0) || (cmd[0] == '\0'))
+    {
+        return;
+    }
+
+    App_UART_Print("[MQTT CMD] ");
+    App_UART_Print(cmd);
+    App_UART_Print("\r\n");
+
+    /* ThingsCloud 下发的属性 JSON（可同时带多个属性）：
+     *   {"led":true}            七色灯 开/关
+     *   {"sos":true}            SOS 报警 开/关
+     *   {"buzzer":true}         蜂鸣器常响 开/关
+     *   {"page":3}              切换页面 1~5 */
+    if (cmd[0] == '{')
+    {
+        uint8_t val = 0U;
+        uint8_t handled = 0U;
+        int32_t page = 0;
+
+        if (Json_GetBool(cmd, "led", &val) != 0U)
+        {
+            handled = 1U;
+            if (val != 0U)
+            {
+                g_ui.last_cmd = (uint8_t)'1';
+                Send_LedCmd('1');
+                App_UART_Print("[OK] LED ON\r\n");
+            }
+            else
+            {
+                g_ui.last_cmd = (uint8_t)'2';
+                Send_LedCmd('2');
+                App_UART_Print("[OK] LED OFF\r\n");
+            }
+        }
+        if (Json_GetBool(cmd, "sos", &val) != 0U)
+        {
+            handled = 1U;
+            g_ui.last_cmd = (uint8_t)((val != 0U) ? '3' : '4');
+            Send_BeepCmd((val != 0U) ? '3' : '4');
+            App_UART_Print((val != 0U) ? "[OK] SOS ON\r\n" : "[OK] SOS OFF\r\n");
+        }
+        if (Json_GetBool(cmd, "buzzer", &val) != 0U)
+        {
+            handled = 1U;
+            g_ui.last_cmd = (uint8_t)((val != 0U) ? '3' : '4');
+            Send_BeepCmd((val != 0U) ? 'B' : 'b');
+            App_UART_Print((val != 0U) ? "[OK] BUZZER ON\r\n" : "[OK] BUZZER OFF\r\n");
+        }
+        if (Json_GetInt(cmd, "page", &page) != 0U)
+        {
+            handled = 1U;
+            if ((page >= 1) && (page <= 5))
+            {
+                g_ui.page_req = (uint8_t)(page - 1);
+                App_UART_Print("[OK] PAGE SET\r\n");
+            }
+            else
+            {
+                App_UART_Print("[??] PAGE out of range (1-5)\r\n");
+            }
+        }
+        if (handled != 0U)
+        {
+            return;
+        }
+        App_UART_Print("[MQTT CMD] unknown\r\n");
+        return;
+    }
+
+    if ((Cmd_Equals(cmd, "1") != 0U) || (Cmd_Equals(cmd, "led_on") != 0U) ||
+        (Cmd_Equals(cmd, "light_on") != 0U))
+    {
+        g_ui.last_cmd = (uint8_t)'1';
+        Send_LedCmd('1');
+        App_UART_Print("[OK] LED ON\r\n");
+    }
+    else if ((Cmd_Equals(cmd, "2") != 0U) || (Cmd_Equals(cmd, "led_off") != 0U) ||
+             (Cmd_Equals(cmd, "light_off") != 0U))
+    {
+        g_ui.last_cmd = (uint8_t)'2';
+        Send_LedCmd('2');
+        App_UART_Print("[OK] LED OFF\r\n");
+    }
+    else if ((Cmd_Equals(cmd, "3") != 0U) || (Cmd_Equals(cmd, "sos") != 0U) ||
+             (Cmd_Equals(cmd, "beep_on") != 0U))
+    {
+        g_ui.last_cmd = (uint8_t)'3';
+        Send_BeepCmd('3');
+        App_UART_Print("[OK] SOS BEEP ON\r\n");
+    }
+    else if ((Cmd_Equals(cmd, "4") != 0U) || (Cmd_Equals(cmd, "beep_off") != 0U))
+    {
+        g_ui.last_cmd = (uint8_t)'4';
+        Send_BeepCmd('4');
+        App_UART_Print("[OK] BEEP OFF\r\n");
+    }
+    else if ((Cmd_Equals(cmd, "0") != 0U) || (Cmd_Equals(cmd, "all_off") != 0U))
+    {
+        g_ui.last_cmd = (uint8_t)'0';
+        Send_LedCmd('2');
+        Send_BeepCmd('0');
+        App_UART_Print("[OK] ALL OFF\r\n");
+    }
+    else if ((Cmd_Equals(cmd, "next") != 0U) || (Cmd_Equals(cmd, "page") != 0U) ||
+             (Cmd_Equals(cmd, "next_page") != 0U))
+    {
+        g_ui.page_req = 0xFEU;
+        App_UART_Print("[OK] NEXT PAGE\r\n");
+    }
+    else if ((Cmd_Equals(cmd, "page1") != 0U) || (Cmd_Equals(cmd, "p1") != 0U))
+    {
+        g_ui.page_req = 0U;
+    }
+    else if ((Cmd_Equals(cmd, "page2") != 0U) || (Cmd_Equals(cmd, "p2") != 0U))
+    {
+        g_ui.page_req = 1U;
+    }
+    else if ((Cmd_Equals(cmd, "page3") != 0U) || (Cmd_Equals(cmd, "p3") != 0U))
+    {
+        g_ui.page_req = 2U;
+    }
+    else if ((Cmd_Equals(cmd, "page4") != 0U) || (Cmd_Equals(cmd, "p4") != 0U))
+    {
+        g_ui.page_req = 3U;
+    }
+    else if ((Cmd_Equals(cmd, "page5") != 0U) || (Cmd_Equals(cmd, "p5") != 0U))
+    {
+        g_ui.page_req = 4U;
+    }
+    else if (Cmd_Equals(cmd, "screen_on") != 0U)
+    {
+        g_ui.screen_on = 1U;
+    }
+    else if (Cmd_Equals(cmd, "screen_off") != 0U)
+    {
+        g_ui.screen_on = 0U;
+    }
+    else if ((Cmd_Equals(cmd, "screen") != 0U) || (Cmd_Equals(cmd, "backlight") != 0U))
+    {
+        g_ui.screen_on = (uint8_t)((g_ui.screen_on != 0U) ? 0U : 1U);
+    }
+    else
+    {
+        App_UART_Print("[MQTT CMD] unknown\r\n");
+    }
+}
+
 /**
   * @brief  USART1 接收中断：把字节送入接收队列，唤醒串口任务
   */
@@ -1201,6 +1546,8 @@ void vApplicationStackOverflowHook(TaskHandle_t xTask, char *pcTaskName)
     (void)xTask;
     (void)pcTaskName;
 
+    /* 若发生栈溢出，点亮红灯并停住，方便和“正常黑屏”区分 */
+    GPIO_ResetBits(GPIOB, GPIO_Pin_5);
     taskDISABLE_INTERRUPTS();
     for (;;);
 }

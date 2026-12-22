@@ -27,6 +27,7 @@ typedef struct
     volatile uint16_t cadence;   /* 当前步频（步/分钟） */
     volatile uint16_t accel_mg;  /* 当前合加速度（mg） */
     volatile uint32_t steps;     /* 累计步数 */
+    volatile uint8_t  page_req;  /* 0xFF=无请求；0~4=目标页面；0xFE=下一页 */
 } UI_State_t;
 
 /* 在 main.c 中定义 */
